@@ -128,8 +128,8 @@ type family struct {
 // loadedFamily holds one address family's programs and the maps the tests
 // read or write.
 type loadedFamily struct {
-	ingressFD, egressFD                                                          int
-	config, pending, conntrack, events, ingress, ingressPodState, egressPodState goebpfmaps.BpfMap
+	ingressFD, egressFD                                                                  int
+	config, pending, conntrack, events, ingress, egress, ingressPodState, egressPodState goebpfmaps.BpfMap
 }
 
 // loadFamily loads the events and shared binaries, then ingressBinary and the
@@ -171,7 +171,7 @@ func loadFamily(t *testing.T, dir string, fam family, ingressBinary string) load
 	}
 	return loadedFamily{ingressFD: ingressFD, egressFD: egressFD,
 		config: sharedMaps[TC_CONFIG_MAP], pending: sharedMaps[TCP_RESET_PENDING_MAP],
-		conntrack: globalMaps[AWS_CONNTRACK_MAP], events: globalMaps[AWS_EVENTS_MAP], ingress: ingressMaps[utils.TC_INGRESS_MAP], ingressPodState: ingressMaps[utils.TC_INGRESS_POD_STATE_MAP],
+		conntrack: globalMaps[AWS_CONNTRACK_MAP], events: globalMaps[AWS_EVENTS_MAP], ingress: ingressMaps[utils.TC_INGRESS_MAP], egress: egressMaps[utils.TC_EGRESS_MAP], ingressPodState: ingressMaps[utils.TC_INGRESS_POD_STATE_MAP],
 		egressPodState: egressMaps[utils.TC_EGRESS_POD_STATE_MAP]}
 }
 
