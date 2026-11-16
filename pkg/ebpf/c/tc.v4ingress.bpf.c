@@ -436,6 +436,22 @@ int handle_ingress(struct __sk_buff *skb)
 			}
 		}
 
+		// Only the first fragment of a datagram carries the L4 header, so for a
+		// fragment with a non-zero offset the bytes read above are payload, not
+		// ports or flags. Discard what they produced. Ports of 0 match only
+		// a rule that applies to any port, so the fragment is still delivered
+		// wherever policy allows the peer on any port, as it is today.
+		// Dropping it instead would lose the whole datagram, since the receiver
+		// cannot reassemble without it. is_tcp_syn is reset too: left set from
+		// payload bytes, it could force a reverse-flow hit that is really an
+		// established response through full re-evaluation with the now-zeroed
+		// ports, which only an ANY_PORT rule matches.
+		if (bpf_ntohs(ip->frag_off) & IPV4_FRAG_OFFSET_BITS) {
+			l4_src_port = 0;
+			l4_dst_port = 0;
+			is_tcp_syn = false;
+		}
+
 		trie_key.prefix_len = 32;
 		trie_key.ip[0] = ip->saddr & 0xff;
 		trie_key.ip[1] = (ip->saddr >> 8) & 0xff;
