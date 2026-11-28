@@ -4,7 +4,7 @@ Split each policy controller's reconcile in two:
 - **Stage 1** records what each policy selects and queues the pod identifiers it affects.
 - **Stage 2**, keyed by pod identifier, programs each identifier's eBPF maps from the newest state.
 
-Repeated changes to one identifier coalesce into one write. Stage 2 runs one worker per controller, and `--max-concurrent-reconciles` stays unread. Its queue would keep more workers safe for any one identifier. One worker narrows a window during rollouts in which a new pod can be left at the baseline, but does not close it (see Risks).
+Changes that reach an identifier while it waits in stage 2 coalesce into one write. Stage 2 runs one worker per controller, and `--max-concurrent-reconciles` stays unread. Its queue would keep more workers safe for any one identifier. One worker narrows a window during rollouts in which a new pod can be left at the baseline, but does not close it (see Risks).
 
 ## Motivation
 
@@ -19,20 +19,32 @@ Each controller runs one worker on `(slice, parent)` requests. Each reconcile re
 
 The work this change removes grows with the identifiers on the node times the slice events that select them. It is large only when a cluster-wide policy makes every pod change an event for every identifier.
 
-**On EKS, with real eBPF** (`main` at `43371aa` against #838 at `41ccc99`). `awslbc-loadtest`: 29.5k pods in 100 namespaces with 12 NetworkPolicies each, none with peers outside its namespace; 3 real Bottlerocket nodes, kernel 6.12. Figures are the time from an agent restart until every identifier is programmed, where given, and agent CPU per node, per round for the churn scenarios; 2 runs each, with 3 churn rounds per run:
+**On EKS, with real eBPF** (`main` at `43371aa` against #838 at `41ccc99`). `awslbc-loadtest`: 29.5k pods in 100 namespaces with 12 NetworkPolicies each, none with peers outside its namespace; 3 real Bottlerocket nodes, kernel 6.12. Some scenarios add a policy that spans the cluster or grow the cluster:
+- **One ClusterNetworkPolicy selecting all pods:** Baseline tier, over every namespace labelled `tenant`; its only rule accepts egress to 192.0.2.0/24.
+- **All-pods peers:** in 10 of the churn namespaces, a NetworkPolicy selecting every pod there allows TCP port 9 from `namespaceSelector: {}`. Each lists about 25k peers, in 124 slices.
+- **The cluster at 2×:** 60 more kwok nodes and twice the fake pods, 59k pods in all. The real nodes keep the same identifiers.
+
+Figures are the time from an agent restart until every identifier is programmed, where given, and agent CPU per node, per round for the churn scenarios. Rows marked † are one run, of 3 churn rounds or 2 restarts; the others are 2 runs each, with 3 churn rounds per run:
 
 | Identifiers per node (touched) | Scenario | Cluster-wide policy | Today | This change |
 |---|---|---|---|---|
 | 92–94 (all) | Agent restart, until every identifier is programmed | none | 45–50 s, 38 CPU-s | 44–45 s, 34 CPU-s |
 | 92–94 (all) | Agent restart, until every identifier is programmed | one ClusterNetworkPolicy selecting all pods | 137–143 s, 153 CPU-s | 32–33 s, 42–43 CPU-s |
+| 92–94 (all) | Agent restart, until every identifier is programmed; the cluster at 2× † | one ClusterNetworkPolicy selecting all pods | still reconciling 15 min after the restart; not measured further | 39–41 s, 83 CPU-s |
+| 92–94 (all) | Agent restart, until every identifier is programmed † | all-pods peers in 10 namespaces | 335–338 s, 333 CPU-s | 45–50 s, 39–40 CPU-s |
 | 54–60 (25–30) | 90 pods replaced in 30 namespaces | none | 17–19 CPU-s | 18–19 CPU-s |
 | 54–60 (25–30) | 90 pods replaced in 30 namespaces | one ClusterNetworkPolicy selecting all pods | 40–42 CPU-s | 21 CPU-s |
+| 54–60 (25–30) | 90 pods replaced in 30 namespaces; the cluster at 2× † | one ClusterNetworkPolicy selecting all pods | 52 CPU-s | 22–23 CPU-s |
+| 54–60 (25–30) | 90 pods replaced in 30 namespaces † | all-pods peers in 10 namespaces | 61–67 CPU-s | 56–60 CPU-s |
 | 92–94 (63–68) | 196 pods replaced in 98 namespaces | one ClusterNetworkPolicy selecting all pods | 99–106 CPU-s | 41–43 CPU-s |
 
-- **Latency.** With the cluster-wide policy, cluster-policy programming p50 drops from at most 1 s to at most 0.25 s, and p99 from at most 2 s to at most 1 s. Network-policy programming is at most 0.25 s at p50 and p99 on both, apart from one 196-pod round of this change at 0.5 s p99.
-- **Convergence.** A 90-pod round converges in 59–87 s on both, with or without the cluster-wide policy, so the pod rollout sets it. A 196-pod round converges in 108–114 s today; with this change, five of six rounds took 108–114 s and one 125 s.
-- **Kernel work.** Map writes per churn round are about the same on both; the saving is recomputation. After a restart, this change writes 0.7–0.8k map entries per node, against 3.1k today without the cluster-wide policy and 41k with it.
-- **Memory.** Agent resident memory per node during churn is within about 15 MB on both. Sampled 30 s after programming settles following a restart, it is higher with this change: 182–193 MB against 149–156 MB without the cluster-wide policy, and 231–237 MB against 182–184 MB with it. `8fd1a15` measured the same. The cause is not yet known.
+- **Latency.** With the ClusterNetworkPolicy, cluster-policy programming p50 drops from at most 1 s to at most 0.25 s, and p99 from at most 2 s to at most 1 s. At 2×, today's rises to 4 s p50 and 6 s p99; this change's stays at 0.25 s. With all-pods peers, network-policy programming p50 drops from 11–14 s to 2 s, and p99 from 21–26 s to 4 s. Otherwise network-policy programming is at most 0.25 s at p50 and p99 on both, apart from one 196-pod round of this change at 0.5 s p99.
+- **Convergence.** A 90-pod round converges in 59–87 s on both in every variant, so the pod rollout sets it. A 196-pod round converges in 108–114 s today; with this change, five of six rounds took 108–114 s and one 125 s.
+- **Where the saving comes from.** On both, a reconcile of a slice covers every identifier on the node that the slice's policy selects. Today's reconcile rewrites each of them in turn. Here it queues them, and stage 2 merges an identifier's requests only while it waits. When stage 2 is behind, an identifier is written about once per burst; when it keeps up, each slice event gets its own pass, as today:
+  - After a restart at 1×, this change makes 0.7–0.8k map-write calls per node, against 3.1k today without the ClusterNetworkPolicy and 41k with it. At 2× with the ClusterNetworkPolicy it makes 30k: stage 1 reconciles the policy's 290 slices one at a time, and each reconcile queues every identifier the policy selects here.
+  - In churn with the ClusterNetworkPolicy, map-write calls per round are about the same on both at 1×. At 2× this change makes 5.7–5.9k per node against today's 3.4k, at under half the CPU: today's reconciles per round fall from 0.75–0.82k per node to 0.45k, as its own queue merges repeated events of a slice.
+  - With all-pods peers, each pod change changes the rules of every identifier the policy selects, so there is little to merge. Churn CPU drops by about 10%; the gain is latency.
+- **Memory.** Agent resident memory per node during churn is within about 15 MB on both. In the one sample per restart, taken 30 s after programming settles, it is higher with this change: 182–193 MB against 149–156 MB without a cluster-wide policy, 231–237 MB against 182–184 MB with the ClusterNetworkPolicy, and 390–401 MB against 355–363 MB with all-pods peers. Sampled every 30 s, the heap that Go has freed but not yet returned to the OS swings by up to about 110 MB per node within minutes on both, more than those gaps, so these samples do not settle whether this change holds more memory.
 
 **With a harness** (on the 2026-11-24 revision of #838, before the follow-up commits). It runs the agent's controllers and rule computation against a fake BPF client, so there are no kernel calls. It is modelled on `awslbc-loadtest`: 29.5k pods in 100 namespaces with 12 policies each. In 2 namespaces, one of those policies allows ingress from every pod. Figures are the median of 3 runs, wall time and agent CPU of one burst on the agent's node:
 
@@ -48,7 +60,7 @@ The work this change removes grows with the identifiers on the node times the sl
 | 1,050 (1,050 / 94) | Cold start / 144 pods replaced; the cluster at 3× | all-pods peers | 1,510 s / 1,243 s | 26 s / 18 s |
 | 3,678 (3,678 / 320) | Cold start / 480 pods replaced; the cluster at 10× | all-pods peers | not run | 85 s / 57 s |
 
-- **Coalescing is the gain.** Rule-map writes per identifier fall from 6.7–77 to about 1.
+- **Coalescing is the gain.** Stage 2 has a backlog in these bursts, and rule-map writes per identifier fall from 6.7–77 to about 1. On real nodes it merges less when it keeps up; see Where the saving comes from, above.
 - **Real nodes keep the seconds, not the ratio.** The fake client has no kernel cost. The agent writes only changed entries to the kernel, and coalescing cuts those by just 9–12%, so kernel time is nearly the same in both, and the speedup ratio will likely be smaller on real nodes; the time saved stays about the same.
 - **Steady load.** An isolated change costs about 0.7 ms either way. Today's code falls behind at 10 events/s and saturates at 30/s; one stage-2 worker keeps up at 100/s with p99 under 3.5 s.
 - **Failures.** With 10% of identifiers always failing, the healthy ones converge in 7.5 s (cold start) and 4.8 s (churn), against 126 s and 101 s today. With every write failing at random 30% of the time, today's code doesn't converge within 5 minutes of a cold start; this change converges in 146 s, and after churn in 8.6 s against 100 s.
@@ -56,8 +68,9 @@ The work this change removes grows with the identifiers on the node times the sl
 
 ### Use Cases
 
-1. **Pod churn on busy nodes.** A rollout or scale-up changes many slices of the policies that select a node's pods. Each identifier is written about once per burst instead of once per slice event.
-2. **Large policy edits.** An edit that NPC spreads over many slices is applied once per identifier instead of once per slice.
+1. **Pod churn on busy nodes.** A rollout or scale-up changes many slices of the policies that select a node's pods. An identifier is written once for all the slice events that reach it while it waits, instead of once per slice event.
+2. **Large policy edits.** An edit that NPC spreads over many slices is applied once per identifier for the slices that arrive while it waits, instead of once per slice.
+3. **Agent restarts.** Every slice is reconciled at startup. With a policy spanning the cluster, today's agent takes 2–6 minutes to program every identifier after a restart, and more than 15 with the cluster at 2×; this change's takes under a minute in every case measured.
 
 ### Non-Goals
 
@@ -84,7 +97,7 @@ There is no new flag, and no flag changes. `--max-concurrent-reconciles` is defi
 2. Reads the identifier's recorded slices again after the attach, so a change recorded while it attached is written, and reads them from the informer cache. It writes the union of their rules, or the baseline if none: allow-all in standard mode, deny in strict mode. Attach and write happen in the same pass, as today.
 3. Returns any attach or write failure, so the identifier is retried with backoff: 5 ms, doubling up to 30 s. A skipped attach (`ErrProbeAttachSkipped`, for a multi-NIC pod whose interface count is unknown) is not a failure and is not retried: the pod waits for a later policy event or CNI ADD.
 
-The queue never hands an identifier to two workers at once. It processes an identifier again if it was queued during a pass, so the last pass always reads the newest state. That would keep more than one worker safe for any one identifier. It is also what coalesces: changes that arrive while an identifier waits are applied in one pass.
+The queue never hands an identifier to two workers at once. It processes an identifier again if it was queued during a pass, so the last pass always reads the newest state. That would keep more than one worker safe for any one identifier. It is also what coalesces: changes that arrive while an identifier waits are applied in one pass. A change that arrives after its pass has started gets another pass, so when stage 2 keeps up with stage 1, each slice event gets its own pass.
 
 **Kept from today:**
 - **Target groups (#800).** A grouped PolicyEndpoint applies only to the pods its group lists, within its own policy. The filter is in the slice lookup that stage 2 and the CNI ADD path share.
@@ -139,7 +152,7 @@ How the cases differ, now and today:
 ### Open Items
 
 - **Startup reconstruction (follow-up, inherited from today).** While stage 1 reconciles the initial list after a restart, a pass writes the policies recorded so far, and so does a CNI ADD. Each later policy's reconcile queues the identifiers it selects that have programs here, so an identifier has its full set once every policy selecting it has been reconciled. Two gaps remain, and both leave stale rules only on identifiers that no current policy selects, on any node. The rules of policies deleted while the agent was down stay on such identifiers. And a deselection the agent has not written when it stops, whether a slice deletion or an update that stops selecting an identifier, is lost, since stopping drops both queues and the restarted agent does not know the earlier selection. Today such a change is lost if its reconcile has not started; here it can also be lost after stage 1 has recorded it, while it waits in stage 2. After a restart, each policy's first reconcile queues the identifiers it selects that have programs here, recovered from their pins, so an identifier that any current policy selects is rewritten from the current slices. Today it is rewritten only if a policy selects one of its pods on this node. The follow-up builds both controllers' state from the synced caches before either stage 2 starts, then queues every identifier with programs on the node, which needs a way to list them, and has a CNI ADD that creates an identifier's programs queue both stage 2s.
-- **Memory after a restart.** On EKS, agent resident memory after a restart is higher than today by about 35 MB per node without a cluster-wide policy and 50 MB with one (see Motivation). The cause is not yet known.
+- **Memory after a restart.** On EKS, one sample per restart shows agent resident memory 35–50 MB per node higher than today (see Motivation), less than the swing in heap Go has freed but not returned. Heap profiles after a forced GC, at the same point after a restart on both, would settle whether this change holds more.
 - **Attach rollback.** Detach filters on attach rollback.
 - **Debounce.** A stage-2 debounce.
 - **Unit tests.** Default-deny, cluster-policy stress and strict-mode unit tests.
