@@ -1059,6 +1059,42 @@ func TestFWRuleProcessor_NodeIPNetworkAddressRuleNotSkipped(t *testing.T) {
 	})
 }
 
+func TestFWRuleProcessor_NodeIPExceptionPreservesAllow(t *testing.T) {
+	tests := []struct {
+		name       string
+		nodeIP     string
+		hostMask   string
+		ruleCIDR   string
+		enableIPv6 bool
+	}{
+		{name: "IPv4", nodeIP: "10.0.1.0", hostMask: "/32", ruleCIDR: "10.0.1.77/24"},
+		{name: "IPv6", nodeIP: "2001:db8::", hostMask: "/128", ruleCIDR: "2001:db8::77/64", enableIPv6: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodeHost := tt.nodeIP + tt.hostMask
+			_, nodeCIDR, err := net.ParseCIDR(nodeHost)
+			if !assert.NoError(t, err) {
+				return
+			}
+			_, ruleCIDR, err := net.ParseCIDR(tt.ruleCIDR)
+			if !assert.NoError(t, err) {
+				return
+			}
+			got, err := NewFirewallRuleProcessor(tt.nodeIP, tt.hostMask, tt.enableIPv6).
+				ComputeMapEntriesFromEndpointRules([]EbpfFirewallRules{{
+					IPCidr: v1alpha1.NetworkAddress(tt.ruleCIDR),
+					Except: []v1alpha1.NetworkAddress{v1alpha1.NetworkAddress(nodeHost)},
+				}})
+			assert.NoError(t, err)
+			nodeKey := string(utils.ComputeTrieKey(*nodeCIDR, tt.enableIPv6))
+			assert.Equal(t, utils.ComputeTrieValue([]v1alpha1.Port{}, true, false), got[nodeKey])
+			assert.Contains(t, got, string(utils.ComputeTrieKey(*ruleCIDR, tt.enableIPv6)))
+		})
+	}
+}
+
 // TestClusterPolicy_RepeatedCIDRNotExponential verifies that N rules sharing the
 // same CIDR are processed in linear time and memory. Previously each repeat copied
 // the CIDR's own accumulated L4 rules onto itself, doubling the list per rule (O(2^N)).
