@@ -1577,3 +1577,45 @@ func TestFWRuleProcessor_ExceptEntryKeepsOtherRulesPorts743(t *testing.T) {
 		})
 	}
 }
+
+// TestComputeMapEntries_IPv6Slash32IsNotAHost checks that an IPv6 /32 rule is
+// treated as a network: a narrower rule inside it inherits its ports, unless
+// the /32 rule excepts that range.
+func TestComputeMapEntries_IPv6Slash32IsNotAHost(t *testing.T) {
+	protocolTCP := corev1.ProtocolTCP
+	tcp := func(port int32) []v1alpha1.Port { return []v1alpha1.Port{{Protocol: &protocolTCP, Port: &port}} }
+
+	const nodeIP = "2001:db8::1"
+	tests := []struct {
+		name  string
+		rules []EbpfFirewallRules
+		want  map[string]string
+	}{
+		{
+			name: "narrower rule inherits the /32 rule's ports",
+			rules: []EbpfFirewallRules{
+				{IPCidr: "2001:db8::/32", L4Info: tcp(443)},
+				{IPCidr: "2001:db8:5::/64", L4Info: tcp(22)},
+			},
+			want: map[string]string{nodeIP + "/128": "any", "2001:db8::/32": "tcp/443",
+				"2001:db8:5::/64": "tcp/22,tcp/443"},
+		},
+		{
+			name: "control: narrower rule inside the /32 rule's except does not inherit",
+			rules: []EbpfFirewallRules{
+				{IPCidr: "2001:db8::/32", Except: []v1alpha1.NetworkAddress{"2001:db8:5::/48"}, L4Info: tcp(443)},
+				{IPCidr: "2001:db8:5::/64", L4Info: tcp(22)},
+			},
+			want: map[string]string{nodeIP + "/128": "any", "2001:db8::/32": "tcp/443",
+				"2001:db8:5::/48": "deny", "2001:db8:5::/64": "tcp/22"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := NewFirewallRuleProcessor(nodeIP, "/128", true).ComputeMapEntriesFromEndpointRules(tt.rules)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, decodeFirewallMap(t, got))
+		})
+	}
+}
