@@ -42,7 +42,7 @@ func TestCheckAndDeriveL4Info_DoesNotParseExceptsPerLookup(t *testing.T) {
 
 	for _, except := range excepts {
 		_, ipNet, _ := net.ParseCIDR(string(except))
-		assert.True(t, contributions["10.0.0.0/8"][0].inExcept(ipNet.IP), "except %s missing from the contribution's trie", except)
+		assert.True(t, contributions["10.0.0.0/8"][0].inExcept(ipNet), "except %s missing from the contribution's trie", except)
 	}
 	assert.Empty(t, checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie(string(excepts[len(excepts)-1]), trie, contributions),
 		"a target inside the rule's except must not inherit its ports")

@@ -93,27 +93,41 @@ func (t *cidrTrie) insert(cidrStr string) {
 	node.cidrKey = ipNet.String()
 }
 
-// containsIP reports whether any key in the trie contains ip, and how many
-// nodes it visited to find out. It stops at the first containing key, so it
-// visits at most one node per address bit however many keys the trie holds.
-func (t *cidrTrie) containsIP(ip net.IP) (found bool, visited int) {
-	ipBytes, isV6 := normalizeIP(ip)
+// coversCIDR reports whether some key in the trie contains the whole of
+// target, that is a key no longer than target's prefix that matches its
+// leading bits. A longer key that only shares target's network address does
+// not count. The walk stops at target's prefix length, so it visits at most
+// one node per prefix bit however many keys the trie holds.
+func (t *cidrTrie) coversCIDR(target *net.IPNet) bool {
+	if target == nil {
+		return false
+	}
+	ipBytes, isV6 := normalizeIP(target.IP)
 	if ipBytes == nil {
-		return false, 0
+		return false
+	}
+	ones, bits := target.Mask.Size()
+	if bits == 0 {
+		return false
+	}
+	if !isV6 && bits == 128 {
+		// v4-mapped IPv6 CIDR: same adjustment as insert.
+		ones -= 96
+	}
+	if ones < 0 || ones > len(ipBytes)*8 {
+		return false
 	}
 	node := t.rootFor(isV6)
-	maxBits := len(ipBytes) * 8
 	for i := 0; ; i++ {
-		visited++
 		if node.cidrKey != "" {
-			return true, visited
+			return true
 		}
-		if i == maxBits {
-			return false, visited
+		if i == ones {
+			return false
 		}
 		bit := (ipBytes[i/8] >> uint(7-(i%8))) & 1
 		if node.children[bit] == nil {
-			return false, visited
+			return false
 		}
 		node = node.children[bit]
 	}

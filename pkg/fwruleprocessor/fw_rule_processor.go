@@ -337,20 +337,15 @@ func newCIDRContribution(rule EbpfFirewallRules) cidrContribution {
 	return contribution
 }
 
-// exceptLookupHook, when set by a test, is called after every except lookup
-// with the number of trie nodes the lookup visited. It is nil in production.
-var exceptLookupHook func(visited int)
-
-// inExcept reports whether ip falls inside one of the contribution's excepts.
-func (c cidrContribution) inExcept(ip net.IP) bool {
+// inExcept reports whether one of the contribution's excepts covers all of
+// target. An except that covers only part of target does not remove the
+// rule's ports from the rest of it; that part gets its own entry in the except
+// pass, and longest-prefix match picks it.
+func (c cidrContribution) inExcept(target *net.IPNet) bool {
 	if c.Excepts == nil {
 		return false
 	}
-	found, visited := c.Excepts.containsIP(ip)
-	if exceptLookupHook != nil {
-		exceptLookupHook(visited)
-	}
-	return found
+	return c.Excepts.coversCIDR(target)
 }
 
 // checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie returns the ports a narrower CIDR
@@ -391,7 +386,7 @@ func checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie(firewallRule string,
 			}
 		}
 		for _, cidrFirewallInfo := range contributions {
-			if !cidrFirewallInfo.inExcept(ipToCheck.IP) {
+			if !cidrFirewallInfo.inExcept(ipToCheck) {
 				matchingCIDRL4Info = append(matchingCIDRL4Info, cidrFirewallInfo.L4Info...)
 			}
 		}

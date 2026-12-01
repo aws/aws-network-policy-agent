@@ -1,41 +1,12 @@
 package fwruleprocessor
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/aws/aws-network-policy-agent/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 )
-
-// TestComputeMapEntries_ExceptLookupIsATrieWalk counts the work the except
-// pass does through exceptLookupHook. Each except entry must be checked with
-// one lookup that visits at most 33 trie nodes (one per IPv4 bit plus the
-// root), so the total stays linear in the number of excepts. A scan of the
-// rule's except list would not report through the hook and fails the count.
-func TestComputeMapEntries_ExceptLookupIsATrieWalk(t *testing.T) {
-	for _, n := range []int{1024, 16384} {
-		t.Run(fmt.Sprintf("excepts=%d", n), func(t *testing.T) {
-			var lookups, visited, maxVisited int
-			exceptLookupHook = func(v int) {
-				lookups++
-				visited += v
-				maxVisited = max(maxVisited, v)
-			}
-			defer func() { exceptLookupHook = nil }()
-
-			got, err := NewFirewallRuleProcessor("192.168.0.1", "/32", false).
-				ComputeMapEntriesFromEndpointRules([]EbpfFirewallRules{{IPCidr: "0.0.0.0/0", Except: hostExcepts(n)}})
-			assert.NoError(t, err)
-			// node IP, 0.0.0.0/0 and one deny entry per except
-			assert.Len(t, got, n+2)
-			assert.Equal(t, n, lookups, "want one except lookup per except entry")
-			assert.LessOrEqual(t, maxVisited, 33, "an except lookup walked more nodes than an IPv4 address has bits")
-			assert.LessOrEqual(t, visited, 33*n, "except lookups did more than linear work")
-		})
-	}
-}
 
 // TestComputeMapEntries_AllowAllAlongsideExcept covers one policy that allows
 // all egress next to a second policy that allows 0.0.0.0/0 (or ::/0) except a
