@@ -93,6 +93,46 @@ func (t *cidrTrie) insert(cidrStr string) {
 	node.cidrKey = ipNet.String()
 }
 
+// coversCIDR reports whether some key in the trie contains the whole of
+// target, that is a key no longer than target's prefix that matches its
+// leading bits. A longer key that only shares target's network address does
+// not count. The walk stops at target's prefix length, so it visits at most
+// one node per prefix bit however many keys the trie holds.
+func (t *cidrTrie) coversCIDR(target *net.IPNet) bool {
+	if target == nil {
+		return false
+	}
+	ipBytes, isV6 := normalizeIP(target.IP)
+	if ipBytes == nil {
+		return false
+	}
+	ones, bits := target.Mask.Size()
+	if bits == 0 {
+		return false
+	}
+	if !isV6 && bits == 128 {
+		// v4-mapped IPv6 CIDR: same adjustment as insert.
+		ones -= 96
+	}
+	if ones < 0 || ones > len(ipBytes)*8 {
+		return false
+	}
+	node := t.rootFor(isV6)
+	for i := 0; ; i++ {
+		if node.cidrKey != "" {
+			return true
+		}
+		if i == ones {
+			return false
+		}
+		bit := (ipBytes[i/8] >> uint(7-(i%8))) & 1
+		if node.children[bit] == nil {
+			return false
+		}
+		node = node.children[bit]
+	}
+}
+
 // findContainingKeys walks the trie from root to leaf along the bits of ip,
 // collecting all CIDR keys whose prefix contains the given address.
 // Returns results from shortest prefix (closest to root) to longest.
