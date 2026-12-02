@@ -30,14 +30,18 @@ func TestPolicyEventReaderSkipsAcceptKernel(t *testing.T) {
 	progs := loadFamily(t, dir, fam, fam.ingressBinaries[0])
 	allowTCPPortRule(t, progs.ingress, false)
 
-	// Send the flow log to a file the test can read. Debug level is needed so
-	// that ACCEPT lines would be written if the reader did not skip them.
-	logPath := filepath.Join(t.TempDir(), "flow.log")
+	// Send the agent diagnostic log to a file the test can read. Debug level is
+	// needed so that ACCEPT lines would appear there if the reader did not skip them.
+	logPath := filepath.Join(t.TempDir(), "agent.log")
 	logger.New("debug", logPath, logger.DEFAULT_LOG_FILE_MAX_SIZE, logger.DEFAULT_LOG_FILE_MAX_BACKUPS)
 	t.Cleanup(func() {
 		logger.New(logger.DEFAULT_LOG_LEVEL, logger.DEFAULT_LOG_LOCATION,
 			logger.DEFAULT_LOG_FILE_MAX_SIZE, logger.DEFAULT_LOG_FILE_MAX_BACKUPS)
 	})
+
+	// DENY events now go to policyEventsLog (a separate file). Redirect it to a
+	// temp path so the test can read it without touching DEFAULT_FLOW_LOG_LOCATION.
+	flowLogPath := filepath.Join(t.TempDir(), "flow.log")
 
 	// Datapath scope all: the kernel writes the ACCEPT record, so the only thing
 	// keeping it out of the log is the reader loop's skip under denyOnly below.
@@ -46,6 +50,9 @@ func TestPolicyEventReaderSkipsAcceptKernel(t *testing.T) {
 	require.NoError(t, err)
 	// ConfigurePolicyEventsLogging owns the FD it is given and starts the reader.
 	require.NoError(t, events.ConfigurePolicyEventsLogging(false, dupFD, false, true))
+	// Override policyEventsLog after initialization but before any connections,
+	// so DENY events land in flowLogPath where the test can read them.
+	events.SetPolicyEventsLogForTest(logger.NewFlowEventLoggerAt(flowLogPath))
 
 	// One allowed connection (ACCEPT, which scope deny must not log) and one
 	// denied connection (DENY, which must be logged).
@@ -65,7 +72,7 @@ func TestPolicyEventReaderSkipsAcceptKernel(t *testing.T) {
 	connect(scopeTestDeniedPort)
 
 	require.Eventually(t, func() bool {
-		return strings.Contains(readFileOrEmpty(logPath), "DENY")
+		return strings.Contains(readFileOrEmpty(flowLogPath), "DENY")
 	}, 5*time.Second, 50*time.Millisecond, "DENY line never reached the flow log")
 	assert.NotContains(t, readFileOrEmpty(logPath), "ACCEPT",
 		"scope deny: the reader must not log ACCEPT events")
