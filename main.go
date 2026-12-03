@@ -105,7 +105,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	policyEventsDenyOnly, _ := config.ParsePolicyEventLogsScope(ctrlConfig.PolicyEventLogsScope)
 	ctx := ctrl.SetupSignalHandler()
 
 	var policyEndpointController *controllers.PolicyEndpointsReconciler
@@ -124,7 +123,7 @@ func main() {
 
 		ebpfClient := lo.Must1(ebpf.NewBpfClient(ctx, nodeIP, ctrlConfig.EnablePolicyEventLogs, ctrlConfig.EnableCloudWatchLogs,
 			ctrlConfig.EnableIPv6, ctrlConfig.ConntrackCacheCleanupPeriod, ctrlConfig.ConntrackCacheTableSize, npMode, isMultiNICEnabled, ctrlConfig.LogLevel,
-			ctrlConfig.EnableTCPResetOnDeny, policyEventsDenyOnly))
+			ctrlConfig.EnableTCPResetOnDeny, ctrlConfig.PolicyEventLogsDenyOnly))
 		ebpfClient.ReAttachEbpfProbes()
 
 		policyEndpointController = controllers.NewPolicyEndpointsReconciler(mgr.GetClient(), nodeIP, ebpfClient, ctrlConfig.EnableIPv6)
