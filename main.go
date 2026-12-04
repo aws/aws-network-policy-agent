@@ -32,6 +32,8 @@ import (
 	"github.com/aws/aws-network-policy-agent/pkg/utils/imds"
 	"github.com/aws/aws-network-policy-agent/pkg/version"
 	"github.com/samber/lo"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/aws/aws-network-policy-agent/pkg/logger"
@@ -57,6 +59,14 @@ var (
 	scheme              = runtime.NewScheme()
 	LOCAL_IPAMD_ADDRESS = "unix:///var/run/aws-node/ipamd.sock"
 	npaSocketPath       = "/var/run/aws-node/npa.sock"
+
+	fetchIpamdConfigs = getNetworkPolicyConfigsFromIpamd
+	ipamdRetryBackoff = time.Second
+)
+
+const (
+	ipamdConfigMaxRetries = 5
+	ipamdRetryMaxBackoff  = 10 * time.Second
 )
 
 func init() {
@@ -122,7 +132,7 @@ func main() {
 			nodeIP = lo.Must1(imds.GetMetaData("ipv6"))
 		}
 
-		npMode, isMultiNICEnabled := lo.Must2(getNetworkPolicyConfigsFromIpamd(ctx, log))
+		npMode, isMultiNICEnabled := lo.Must2(getNetworkPolicyConfigsWithRetry(ctx, log))
 
 		ebpfClient := lo.Must1(ebpf.NewBpfClient(ctx, nodeIP, ctrlConfig.EnablePolicyEventLogs, ctrlConfig.EnableCloudWatchLogs,
 			ctrlConfig.EnableIPv6, ctrlConfig.ConntrackCacheCleanupPeriod, ctrlConfig.ConntrackCacheTableSize, npMode, isMultiNICEnabled, ctrlConfig.LogLevel,
@@ -214,6 +224,37 @@ func loadControllerConfig() (config.ControllerConfig, []string, error) {
 	}
 
 	return controllerConfig, extra, nil
+}
+
+func getNetworkPolicyConfigsWithRetry(ctx context.Context, log logger.Logger) (string, bool, error) {
+	backoff := ipamdRetryBackoff
+	for attempt := 0; ; attempt++ {
+		npMode, isMultiNICEnabled, err := fetchIpamdConfigs(ctx, log)
+		if err == nil {
+			return npMode, isMultiNICEnabled, nil
+		}
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
+		if !isIpamdNotReady(err) || attempt == ipamdConfigMaxRetries {
+			return "", false, err
+		}
+		log.Warnf("ipamd is not ready (attempt %d of %d): %v. Retrying in %s", attempt+1, ipamdConfigMaxRetries+1, err, backoff)
+		select {
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, ipamdRetryMaxBackoff)
+	}
+}
+
+func isIpamdNotReady(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	code := status.Code(err)
+	return code == codes.Unavailable || code == codes.DeadlineExceeded
 }
 
 func getNetworkPolicyConfigsFromIpamd(ctx context.Context, log logger.Logger) (string, bool, error) {
