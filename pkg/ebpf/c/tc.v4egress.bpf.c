@@ -231,9 +231,9 @@ static __always_inline int evaluateNamespacePolicyByLookUp(struct keystruct trie
 // record_flow is false for a TCP RST that starts no known flow while TCP reset
 // on deny is on. The ingress program's RST can reach here as the pod's own
 // (its pending entry overwritten by a second SYN on the tuple, or evicted),
-// and a flow recorded for it would let the client's next SYN in as a reply,
-// without ingress evaluation. With the flag off no such RST exists, so pods'
-// RSTs are recorded as before.
+// and a flow recorded for it would let the client's packets on that tuple in
+// as replies, without ingress evaluation. With the flag off no such RST
+// exists, so pods' RSTs are recorded as before.
 static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntrack_key flow_key, __u8 pod_state_val, struct data_t *evt, int pod_state,
 	bool record_flow) {
 
@@ -371,6 +371,7 @@ int handle_egress(struct __sk_buff *skb)
 	struct conntrack_key reverse_flow_key;
 	bool is_tcp_rst = false;
 	struct conntrack_value *reverse_flow_val;
+	bool is_tcp_syn = false;
 	void *data_end = (void *)(long)skb->data_end;
 	void *data = (void *)(long)skb->data;
 	__u8 src_ip[4];
@@ -430,6 +431,7 @@ int handle_egress(struct __sk_buff *skb)
 					return BPF_OK;
 				}
 				is_tcp_rst = l4_tcp_hdr->rst;
+				is_tcp_syn = l4_tcp_hdr->syn && !l4_tcp_hdr->ack;
 				break;
 			case IPPROTO_UDP:
 				if (data + sizeof(*ip) + sizeof(*l4_udp_hdr) > data_end) {
@@ -530,7 +532,9 @@ int handle_egress(struct __sk_buff *skb)
 		//Check if it's a response packet
 		reverse_flow_val = bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key);
 
-		if (reverse_flow_val != NULL) {
+		// A SYN without ACK opens a connection, so it is evaluated even when its
+		// reversed tuple is an allowed flow: the key has no direction or TCP state.
+		if (reverse_flow_val != NULL && !is_tcp_syn) {
 			// Stored in place through the map value pointer, as above.
 			reverse_flow_val->last_seen = bpf_ktime_get_ns();
 			return BPF_OK;

@@ -29,7 +29,9 @@ enum {
 #define IPV6_EXT_WALK_LIMIT 6
 #define IPV6_FRAGMENT_HDR_LEN 8
 #define TCP_FLAGS_OFFSET 13
+#define TCP_FLAG_SYN 0x02
 #define TCP_FLAG_RST 0x04
+#define TCP_FLAG_ACK 0x10
 #define TCP_MIN_HDR_LEN 20
 #define UDP_HDR_LEN 8
 #define SCTP_MIN_HDR_LEN 12
@@ -135,6 +137,13 @@ static __always_inline void parse_ipv6_l4(struct __sk_buff *skb, struct ipv6hdr 
 		(void)bpf_skb_load_bytes(skb, NPA_ETH_HLEN + offset + TCP_FLAGS_OFFSET, &info->tcp_flags,
 					 sizeof(info->tcp_flags));
 	}
+}
+
+// Flags parse_ipv6_l4 couldn't read stay 0, so such a packet is not a SYN.
+static __always_inline bool ipv6_l4_is_tcp_syn(const struct ipv6_l4_info *info)
+{
+	return info->protocol == IPPROTO_TCP &&
+	       (info->tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN;
 }
 
 #endif
