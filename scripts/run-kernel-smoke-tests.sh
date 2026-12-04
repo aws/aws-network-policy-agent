@@ -2,8 +2,8 @@
 
 # Runs the kernel-sensitive test suites against an existing cluster, on IPv4
 # and IPv6 clusters alike, so every kernel line in the nightly matrix gets the
-# same coverage (bpflatency.test's ceilings are the same on both, though its
-# numbers differ by family):
+# same coverage (bpflatency.test's numbers differ by family, so its load
+# ceilings are set per kernel and family below):
 #   policy.test - network policy enforcement through the agent's TC programs
 #   ebpf.test   - eBPF program behavior, including the conntrack shortening of
 #                 denied connections on kernels with the nf_conntrack kfuncs
