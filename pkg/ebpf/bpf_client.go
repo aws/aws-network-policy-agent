@@ -216,7 +216,7 @@ type BPFContext struct {
 
 // policyEventDatapathScope returns the value to write to the policy events
 // scope map and the startup log line. ACCEPT events are skipped in the
-// datapath when --policy-event-logs-scope=deny is set, or when nothing in the
+// datapath when --enable-policy-event-logs=deny-only is set, or when nothing in the
 // agent consumes them (the log level is above debug).
 func policyEventDatapathScope(denyOnly, acceptConsumed bool) (uint32, string) {
 	switch {
@@ -401,9 +401,6 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 	policyEventScope, scopeMsg := POLICY_EVENT_SCOPE_DENY, "Policy event logs disabled: ACCEPT events are not emitted"
 	if enablePolicyEventLogs {
 		policyEventScope, scopeMsg = policyEventDatapathScope(policyEventsDenyOnly, events.AcceptEventsConsumed(policyEventsDenyOnly))
-	}
-	if policyEventsDenyOnly && !enablePolicyEventLogs {
-		log().Warn("--policy-event-logs-scope=deny has no effect without --enable-policy-event-logs=true")
 	}
 	if err := writeTCConfig(tcConfigMap, enableTCPResetOnDeny, policyEventScope); err != nil {
 		log().Errorf("Unable to write the TC programs' config, exiting..error: %v", err)
