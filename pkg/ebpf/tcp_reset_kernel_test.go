@@ -20,8 +20,9 @@ import (
 // them on hand-built packets with BPF_PROG_TEST_RUN, which returns the
 // program's verdict and the packet as the program left it. They check that a
 // denied SYN becomes a well-formed RST only with the flag on, that the egress
-// program passes that RST without recording a flow, and that the ingress
-// program admits replies to a flow the egress program allowed.
+// program passes that RST without recording a flow, that the ingress
+// program admits replies to a flow the egress program allowed, and that
+// neither program takes a new SYN on a flow's reversed tuple for a reply.
 //
 // They need root and the objects from `make build-bpf` (in pkg/ebpf/c, or in
 // BPF_OBJECTS_DIR), so they skip under `make test`. CI runs them with
@@ -44,7 +45,9 @@ const (
 	tcpFlagFin = 0x01
 	tcpFlagSyn = 0x02
 	tcpFlagRst = 0x04
+	tcpFlagPsh = 0x08
 	tcpFlagAck = 0x10
+	tcpFlagUrg = 0x20
 )
 
 const (
@@ -128,8 +131,8 @@ type family struct {
 // loadedFamily holds one address family's programs and the maps the tests
 // read or write.
 type loadedFamily struct {
-	ingressFD, egressFD                                                          int
-	config, pending, conntrack, events, ingress, ingressPodState, egressPodState goebpfmaps.BpfMap
+	ingressFD, egressFD                                                                  int
+	config, pending, conntrack, events, ingress, egress, ingressPodState, egressPodState goebpfmaps.BpfMap
 }
 
 // loadFamily loads the events and shared binaries, then ingressBinary and the
@@ -171,7 +174,7 @@ func loadFamily(t *testing.T, dir string, fam family, ingressBinary string) load
 	}
 	return loadedFamily{ingressFD: ingressFD, egressFD: egressFD,
 		config: sharedMaps[TC_CONFIG_MAP], pending: sharedMaps[TCP_RESET_PENDING_MAP],
-		conntrack: globalMaps[AWS_CONNTRACK_MAP], events: globalMaps[AWS_EVENTS_MAP], ingress: ingressMaps[utils.TC_INGRESS_MAP], ingressPodState: ingressMaps[utils.TC_INGRESS_POD_STATE_MAP],
+		conntrack: globalMaps[AWS_CONNTRACK_MAP], events: globalMaps[AWS_EVENTS_MAP], ingress: ingressMaps[utils.TC_INGRESS_MAP], egress: egressMaps[utils.TC_EGRESS_MAP], ingressPodState: ingressMaps[utils.TC_INGRESS_POD_STATE_MAP],
 		egressPodState: egressMaps[utils.TC_EGRESS_POD_STATE_MAP]}
 }
 
@@ -324,7 +327,7 @@ func assertAnsweredWithReset(t *testing.T, progs loadedFamily, syn tcpSegment) (
 	}
 
 	// The pod's egress policy denies everything, yet the RST passes, and
-	// leaves no flow that would let the client's next SYN in as a reply.
+	// leaves no flow that would let the client's packets on that tuple in as replies.
 	verdict, _ = testRun(t, progs.egressFD, frame)
 	assert.Equal(t, uint32(tcActOK), verdict, "egress passes the RST")
 	assert.Zero(t, countEntries(t, progs.pending), "egress consumed the entry")
@@ -401,8 +404,8 @@ func TestTCPResetOnDenyKernel(t *testing.T) {
 					// egress, leave one pending entry for two RSTs. With the
 					// pod's egress allowing everything, the second RST is
 					// evaluated as the pod's own and allowed. If it recorded a
-					// flow, the client's next SYN would match it as a reply and
-					// skip ingress policy.
+					// flow, the client's packets on that tuple would match it as
+					// replies and skip ingress policy.
 					writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 					defer writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, DEFAULT_DENY)
 					_, first := testRun(t, progs.ingressFD, syn.packet())
@@ -526,4 +529,147 @@ func TestReplyToEgressAllowedFlowPassesIngressDenyKernel(t *testing.T) {
 			assert.Equal(t, uint32(tcActShot), verdict, "a new connection from the peer is denied")
 		})
 	}
+}
+
+// TestNewSYNOnReversedFlowIsEvaluatedKernel checks that a bare SYN whose
+// reversed tuple is an allowed flow is evaluated as a new connection, while
+// real replies on that flow still pass. The conntrack key has no direction or
+// TCP state, so the reverse match alone would take the SYN for a reply.
+func TestNewSYNOnReversedFlowIsEvaluatedKernel(t *testing.T) {
+	dir, required := requireBPFKernelTests(t)
+	const serverPort, ephemeralPort = 18081, 45123
+	families := []family{
+		{"v4", netip.MustParseAddrPort("10.0.0.1:0"), netip.MustParseAddrPort("10.0.1.2:0"),
+			EVENTS_BINARY, TC_EGRESS_BINARY, []string{TC_INGRESS_BINARY, TC_INGRESS_CT_DENY_BINARY}},
+		{"v6", netip.MustParseAddrPort("[fd00::1]:0"), netip.MustParseAddrPort("[fd00:1::2]:0"),
+			EVENTS_V6_BINARY, TC_V6_EGRESS_BINARY, []string{TC_V6_INGRESS_BINARY, TC_V6_INGRESS_CT_DENY_BINARY}},
+	}
+	kfuncsErr := checkKfuncs(ctDenyKfuncs)
+	if kfuncsErr != nil && required {
+		t.Fatalf("kernel lacks the conntrack kfuncs the ct-deny variants need (modprobe nf_conntrack): %v", kfuncsErr)
+	}
+	load := func(t *testing.T, fam family, ingressBinary string) loadedFamily {
+		progs := loadFamily(t, dir, fam, ingressBinary)
+		writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+		writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+		return progs
+	}
+	for _, fam := range families {
+		t.Run(fam.name+"/egress", func(t *testing.T) {
+			// An ingress policy allows the peer to the victim's port, and the
+			// victim's egress denies everything.
+			progs := load(t, fam, fam.ingressBinaries[0])
+			allowTCPPort(t, progs.ingress, fam.client.Addr(), serverPort)
+			peer := netip.AddrPortFrom(fam.client.Addr(), ephemeralPort)
+			victim := netip.AddrPortFrom(fam.pod.Addr(), serverPort)
+
+			verdict, _ := testRun(t, progs.ingressFD, tcpSegment{src: peer, dst: victim, seq: 1, flags: tcpFlagSyn}.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "ingress allows the peer's SYN")
+			require.Equal(t, 1, countEntries(t, progs.conntrack), "ingress recorded the flow")
+
+			reply := tcpSegment{src: victim, dst: peer, seq: 100}
+			assertRepliesPass(t, progs.egressFD, reply, "the victim's egress deny")
+
+			for _, flagOn := range []bool{false, true} {
+				require.NoError(t, writeTCConfig(progs.config, flagOn, POLICY_EVENT_SCOPE_ALL))
+				syn := tcpSegment{src: victim, dst: peer, seq: 200, flags: tcpFlagSyn}
+				verdict, _ = testRun(t, progs.egressFD, syn.packet())
+				assert.Equal(t, uint32(tcActShot), verdict, "flag on %v: the victim's new SYN is denied by its egress", flagOn)
+				assert.Equal(t, 1, countEntries(t, progs.conntrack), "flag on %v: no flow recorded for it", flagOn)
+				assert.Zero(t, countEntries(t, progs.pending), "flag on %v: no RST pending", flagOn)
+			}
+
+			require.NoError(t, writeTCConfig(progs.config, false, POLICY_EVENT_SCOPE_ALL))
+			for _, opener := range newConnectionVariants(tcpSegment{src: victim, dst: peer, seq: 200}) {
+				verdict, _ = testRun(t, progs.egressFD, opener.packet)
+				assert.Equal(t, uint32(tcActShot), verdict, "the victim's %s is denied by its egress", opener.name)
+			}
+			assertRepliesPass(t, progs.egressFD, reply, "the victim's egress deny after the denied SYNs")
+
+			allowTCPPort(t, progs.egress, fam.client.Addr(), ephemeralPort)
+			verdict, _ = testRun(t, progs.egressFD, tcpSegment{src: victim, dst: peer, seq: 300, flags: tcpFlagSyn}.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "a new SYN the victim's egress allows passes")
+		})
+
+		variants := fam.ingressBinaries
+		if kfuncsErr != nil {
+			t.Logf("skipping %s: kernel lacks the conntrack kfuncs: %v", variants[1], kfuncsErr)
+			variants = variants[:1]
+		}
+		for _, ingressBinary := range variants {
+			t.Run(fam.name+"/ingress/"+ingressBinary, func(t *testing.T) {
+				// The mirror: the victim's egress policy allows it to the peer's
+				// port, and its ingress denies everything.
+				progs := load(t, fam, ingressBinary)
+				allowTCPPort(t, progs.egress, fam.client.Addr(), serverPort)
+				peer := netip.AddrPortFrom(fam.client.Addr(), serverPort)
+				victim := netip.AddrPortFrom(fam.pod.Addr(), ephemeralPort)
+
+				verdict, _ := testRun(t, progs.egressFD, tcpSegment{src: victim, dst: peer, seq: 1, flags: tcpFlagSyn}.packet())
+				require.Equal(t, uint32(tcActOK), verdict, "egress allows the victim's SYN")
+				require.Equal(t, 1, countEntries(t, progs.conntrack), "egress recorded the flow")
+
+				reply := tcpSegment{src: peer, dst: victim, seq: 100}
+				assertRepliesPass(t, progs.ingressFD, reply, "the victim's ingress deny")
+
+				syn := tcpSegment{src: peer, dst: victim, seq: 200, flags: tcpFlagSyn}
+				require.NoError(t, writeTCConfig(progs.config, false, POLICY_EVENT_SCOPE_ALL))
+				verdict, _ = testRun(t, progs.ingressFD, syn.packet())
+				assert.Equal(t, uint32(tcActShot), verdict, "flag off: the peer's new SYN is dropped")
+
+				require.NoError(t, writeTCConfig(progs.config, true, POLICY_EVENT_SCOPE_ALL))
+				verdict, rst := testRun(t, progs.ingressFD, syn.packet())
+				assert.Equal(t, uint32(tcActRedirect), verdict, "flag on: the peer's new SYN is answered with a RST")
+				assert.Equal(t, 1, countEntries(t, progs.pending), "RST recorded for the egress program")
+				verdict, _ = testRun(t, progs.egressFD, rst)
+				assert.Equal(t, uint32(tcActOK), verdict, "egress passes the RST")
+				assert.Zero(t, countEntries(t, progs.pending), "egress consumed the entry")
+				assert.Equal(t, 1, countEntries(t, progs.conntrack), "no flow recorded for the new SYN or its RST")
+
+				require.NoError(t, writeTCConfig(progs.config, false, POLICY_EVENT_SCOPE_ALL))
+				for _, opener := range newConnectionVariants(tcpSegment{src: peer, dst: victim, seq: 300}) {
+					verdict, _ = testRun(t, progs.ingressFD, opener.packet)
+					assert.Equal(t, uint32(tcActShot), verdict, "the peer's %s is denied by the victim's ingress", opener.name)
+				}
+				assertRepliesPass(t, progs.ingressFD, reply, "the victim's ingress deny after the denied SYNs")
+
+				allowTCPPort(t, progs.ingress, fam.client.Addr(), ephemeralPort)
+				verdict, _ = testRun(t, progs.ingressFD, syn.packet())
+				assert.Equal(t, uint32(tcActOK), verdict, "a new SYN the victim's ingress allows passes")
+			})
+		}
+	}
+}
+
+// assertRepliesPass checks that replies on the flow reply belongs to pass the
+// program behind fd, whose policy denies them.
+func assertRepliesPass(t *testing.T, fd int, reply tcpSegment, deny string) {
+	t.Helper()
+	for _, v := range []struct {
+		name  string
+		flags uint8
+	}{{"SYN-ACK", tcpFlagSyn | tcpFlagAck}, {"ACK", tcpFlagAck}, {"FIN-ACK", tcpFlagFin | tcpFlagAck}, {"RST-ACK", tcpFlagRst | tcpFlagAck}} {
+		reply.flags = v.flags
+		verdict, _ := testRun(t, fd, reply.packet())
+		assert.Equal(t, uint32(tcActOK), verdict, "a %s on the allowed flow passes %s", v.name, deny)
+	}
+}
+
+type namedPacket struct {
+	name   string
+	packet []byte
+}
+
+// newConnectionVariants are SYNs without ACK on s's tuple that also carry
+// other flags.
+func newConnectionVariants(s tcpSegment) []namedPacket {
+	var out []namedPacket
+	for _, v := range []struct {
+		name  string
+		flags uint8
+	}{{"SYN+FIN", tcpFlagSyn | tcpFlagFin}, {"SYN+RST", tcpFlagSyn | tcpFlagRst}, {"SYN+PSH+URG", tcpFlagSyn | tcpFlagPsh | tcpFlagUrg}} {
+		s.flags = v.flags
+		out = append(out, namedPacket{v.name, s.packet()})
+	}
+	return out
 }
