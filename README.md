@@ -36,26 +36,19 @@ Set this flag to `true` to enable the Network Policy feature support.
 
 #### `enable-policy-event-logs`
 
-Type: Boolean
+Type: Boolean, or `deny-only`
 
 Default: false
 
-Set this flag to `true` to enable the collection & logging of policy decision logs.
+Set this flag to `true` to enable the collection & logging of policy decision logs for both ACCEPT and DENY verdicts.
+
+Set it to `deny-only` to log DENY verdicts only. The datapath does not emit ACCEPT events, so there are no ACCEPT flow lines and no ACCEPT CloudWatch events at any log level.
+
+Accepted values are `true`, `false` and `deny-only` (any case), plus the other spellings a Boolean flag accepts (`t`, `T`, `TRUE`, `True`, `1`, `f`, `F`, `FALSE`, `False`, `0`). Any other value, including `all` and `deny`, makes the agent exit at startup with an error. Pass the value with `=`, as in `--enable-policy-event-logs=deny-only`. A value separated by a space, as in `--enable-policy-event-logs deny-only`, makes the agent exit at startup.
+
+`deny-only` needs an agent image that includes it. An older agent exits on the value.
 
 > Notice: Enabling this feature requires one CPU core per node.
-
-#### `policy-event-logs-scope`
-
-Type: String
-
-Default: all
-
-Requires `enable-policy-event-logs=true`. Selects which policy verdicts produce policy events:
-
-- `all`: ACCEPT and DENY events are emitted by the datapath. ACCEPT events are only logged when `log-level` is `debug`.
-- `deny`: DENY events only. The datapath does not emit ACCEPT events, so there are no ACCEPT flow lines and no ACCEPT CloudWatch events at any log level.
-
-Invalid values fall back to `all`. If `deny` is set while `enable-policy-event-logs` is `false`, the agent logs a warning and the flag has no effect.
 
 #### `enable-cloudwatch-logs`
 
@@ -113,7 +106,7 @@ Default: debug
 
 Sets the logging verbosity for the Network Policy Agent. Valid options are: debug, info, warn, error.
 DENY flow logs are always logged, regardless of the log level.
-ACCEPT flow logs are logged only at debug level, and only if --enable-policy-event-logs is set to true. With `--policy-event-logs-scope=deny`, ACCEPT flow logs are not emitted at any log level.
+ACCEPT flow logs are logged only at debug level, and only if --enable-policy-event-logs is set to `true`. With `--enable-policy-event-logs=deny-only`, ACCEPT flow logs are not emitted at any log level.
 
 #### `conntrack-cache-cleanup-period` (from v1.0.7+)
 

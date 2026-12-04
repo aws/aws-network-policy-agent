@@ -187,7 +187,7 @@ func (r *PolicyEndpointsReconciler) EnablePodSelectorMatching(podReader client.R
 func (r *PolicyEndpointsReconciler) Reconcile(ctx context.Context, req EndpointRequest) (ctrl.Result, error) {
 	log().Infof("Received a new reconcile request %v", req)
 	if err := r.reconcile(ctx, req); err != nil {
-		log().Errorf("Reconcile error: %v", err)
+		log().Errorf("Reconcile error for %v: %v", req, err)
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
@@ -333,7 +333,7 @@ func (r *PolicyEndpointsReconciler) updatePolicyEnforcementStatusForPods(ctx con
 
 func (r *PolicyEndpointsReconciler) reconcilePolicyEndpoint(ctx context.Context,
 	policyEndpoint *policyk8sawsv1.PolicyEndpoint) error {
-	log().Infof("Processing Policy Endpoint  Name: %s Namespace %s", policyEndpoint.Name, policyEndpoint.Namespace)
+	log().Debugf("Processing Policy Endpoint  Name: %s Namespace %s", policyEndpoint.Name, policyEndpoint.Namespace)
 	start := time.Now()
 
 	// Identify pods local to the node. PolicyEndpoint resource will include `HostIP` field and
@@ -673,6 +673,40 @@ func (r *PolicyEndpointsReconciler) cleanupPod(ctx context.Context, targetPod np
 	return true, nil
 }
 
+// targetGroupKey scopes a group to the policy that produced it. A group key is a content hash of
+// the resolved ports, so two policies selecting the same pods can produce the same key for
+// different pods, and a set keyed by the group alone would let one policy's group admit the other's.
+func targetGroupKey(parentNP, targetGroup string) string {
+	return parentNP + "/" + targetGroup
+}
+
+// podIdentifierTargetGroups returns the groups this podIdentifier belongs to, each scoped to its
+// parent policy. A pod belongs to a group when a PolicyEndpoint carrying that group lists it. An
+// empty result means the pod only appears in ungrouped PolicyEndpoints, which is every cluster
+// whose controller does not group and every policy whose pods agree on their named ports.
+func (r *PolicyEndpointsReconciler) podIdentifierTargetGroups(ctx context.Context,
+	refs []utils.PolicyEndpointRef, podIdentifier, resourceNamespace string) map[string]struct{} {
+	groups := make(map[string]struct{})
+	pe := &policyk8sawsv1.PolicyEndpoint{}
+	for _, ref := range refs {
+		peNamespacedName := types.NamespacedName{Name: ref.Name, Namespace: resourceNamespace}
+		if err := r.k8sClient.Get(ctx, peNamespacedName, pe, client.UnsafeDisableDeepCopy); err != nil {
+			continue
+		}
+		// Same guard as the rule loop: the name may have been reused under another parent.
+		if pe.Spec.TargetGroup == "" || pe.Spec.PolicyRef.Name != ref.Parent {
+			continue
+		}
+		for _, p := range pe.Spec.PodSelectorEndpoints {
+			if utils.GetPodIdentifier(p.Name, p.Namespace) == podIdentifier {
+				groups[targetGroupKey(pe.Spec.PolicyRef.Name, pe.Spec.TargetGroup)] = struct{}{}
+				break
+			}
+		}
+	}
+	return groups
+}
+
 func (r *PolicyEndpointsReconciler) deriveIngressAndEgressFirewallRules(ctx context.Context,
 	podIdentifier string, resourceNamespace string, parentNP string, isDeleteFlow bool) ([]fwrp.EbpfFirewallRules, []fwrp.EbpfFirewallRules, bool, bool, error) {
 	return r.deriveIngressAndEgressFirewallRulesForPod(ctx, podIdentifier, resourceNamespace, parentNP, isDeleteFlow, nil)
@@ -690,6 +724,9 @@ func (r *PolicyEndpointsReconciler) deriveIngressAndEgressFirewallRulesForPod(ct
 
 	if policyEndpointList := r.policyEndpointsForPodIdentifier(ctx, podIdentifier, resourceNamespace, newPod); len(policyEndpointList) > 0 {
 		log().Infof("Total number of PolicyEndpoint resources for podIdentifier %s are %d", podIdentifier, len(policyEndpointList))
+		// Derived fresh every time rather than tracked, so a stale map entry for a group this pod
+		// has since left cannot contribute rules.
+		targetGroups := r.podIdentifierTargetGroups(ctx, policyEndpointList, podIdentifier, resourceNamespace)
 		for _, ref := range policyEndpointList {
 			peNamespacedName := types.NamespacedName{
 				Name:      ref.Name,
@@ -711,6 +748,17 @@ func (r *PolicyEndpointsReconciler) deriveIngressAndEgressFirewallRulesForPod(ct
 			if isDeleteFlow && ref.Parent == parentNP {
 				log().Debugf("PE belongs to same NP. Ignore and move on since it's a delete flow parentNP %s currentPE %s", parentNP, ref.Name)
 				continue
+			}
+
+			// A grouped PolicyEndpoint carries the rules of one resolved-port group and applies
+			// only to that group's pods, matched within its own policy. Ungrouped ones always
+			// apply, so a controller that does not set the field behaves exactly as before.
+			if currentPE.Spec.TargetGroup != "" {
+				if _, ok := targetGroups[targetGroupKey(currentPE.Spec.PolicyRef.Name, currentPE.Spec.TargetGroup)]; !ok {
+					log().Debugf("Skipping PE %s: target group %s of policy %s does not contain podIdentifier %s",
+						ref.Name, currentPE.Spec.TargetGroup, currentPE.Spec.PolicyRef.Name, podIdentifier)
+					continue
+				}
 			}
 
 			// currentPE is shared with the informer cache (UnsafeDisableDeepCopy). slices.Clip
@@ -937,7 +985,7 @@ func (r *PolicyEndpointsReconciler) deriveTargetPodsForParentNP(ctx context.Cont
 		return pe.Name
 	})
 
-	log().Infof("Parent NP resource: Name: %s Total PEs for Parent NP: Count: %d", parentNP, len(parentPEList))
+	log().Debugf("Parent NP resource: Name: %s Total PEs for Parent NP: Count: %d", parentNP, len(parentPEList))
 
 	// Gather the pods (local to the node) this policy's rules were applied to in previous
 	// reconciles, from every one of the parent's slices -- not just the reconciled one -- so a
@@ -965,9 +1013,9 @@ func (r *PolicyEndpointsReconciler) deriveTargetPodsForParentNP(ctx context.Cont
 		log().Infof("No PEs left: number of pods to cleanup - %d", len(podsToBeCleanedUp))
 	} else {
 		for _, currentPE := range parentPEObjects {
-			log().Infof("Processing PE Name %s", currentPE.Name)
+			log().Debugf("Processing PE Name %s", currentPE.Name)
 			localTargetPods, localTargetPodIdentifiers, clusterWideTargetPodIdentifiers := r.deriveTargetPods(ctx, &currentPE, parentNP, parentPEList)
-			log().Infof("Adding to current targetPods Total pods: %d", len(localTargetPods))
+			log().Debugf("Adding to current targetPods Total pods: %d", len(localTargetPods))
 			targetPods = append(targetPods, localTargetPods...)
 			for podIdentifier := range localTargetPodIdentifiers {
 				podIdentifiers[podIdentifier] = true
@@ -1028,7 +1076,7 @@ func (r *PolicyEndpointsReconciler) deriveTargetPods(ctx context.Context,
 			continue
 		}
 		if string(pod.PodIP) == string(pod.HostIP) {
-			log().Infof("Skipping hostNetwork pod: name: %s namespace: %s (PodIP == HostIP: %s)",
+			log().Debugf("Skipping hostNetwork pod: name: %s namespace: %s (PodIP == HostIP: %s)",
 				pod.Name, pod.Namespace, pod.PodIP)
 			continue
 		}
@@ -1037,7 +1085,7 @@ func (r *PolicyEndpointsReconciler) deriveTargetPods(ctx context.Context,
 		if nodeIP.Equal(net.ParseIP(string(pod.HostIP))) {
 			targetPods = append(targetPods, npatypes.Pod{NamespacedName: types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, PodIP: pod.PodIP})
 			podIdentifiers[podIdentifier] = true
-			log().Infof("Found a matching Pod: name: %s namespace: %s podIdentifier: %s", pod.Name, pod.Namespace, podIdentifier)
+			log().Debugf("Found a matching Pod: name: %s namespace: %s podIdentifier: %s", pod.Name, pod.Namespace, podIdentifier)
 		}
 		utils.UpdatePodIdentifierToPolicyEndpointMap(&r.podIdentifierToPolicyEndpointMap, &r.podIdentifierToPolicyEndpointMapMutex, podIdentifier, parentNP, parentPEList)
 	}
