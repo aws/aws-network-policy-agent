@@ -32,8 +32,8 @@ func parseEnablePolicyEventLogs(t *testing.T, args ...string) (cfg ControllerCon
 	t.Helper()
 	fs := pflag.NewFlagSet("agent", pflag.ContinueOnError)
 	cfg.BindFlags(fs)
-	err = fs.Parse(args)
-	return cfg, fs.Args(), err
+	rest, err = ParseArgs(fs, args)
+	return cfg, rest, err
 }
 
 // Every value the flag took before deny-only existed must keep its meaning, since the Helm
@@ -96,12 +96,35 @@ func TestEnablePolicyEventLogsFlagRejectsOtherValues(t *testing.T) {
 	}
 }
 
-// Like a bool flag, the value must follow "=". With a space, deny-only is a positional argument
-// and the flag is a bare true. The chart renders the "=" form.
+// The value must follow "=". With a space, pflag would read a bare flag (true) and leave
+// the word as a positional argument, so ParseArgs rejects it instead of logging ACCEPT
+// and DENY. That includes a mistyped value.
 func TestEnablePolicyEventLogsFlagNeedsEquals(t *testing.T) {
-	cfg, rest, err := parseEnablePolicyEventLogs(t, "--enable-policy-event-logs", "deny-only")
+	for _, v := range []string{"deny-only", "true", "false", "dney"} {
+		_, _, err := parseEnablePolicyEventLogs(t, "--enable-policy-event-logs", v)
+		assert.Error(t, err, "space-separated value %q should be rejected", v)
+	}
+	_, _, err := parseEnablePolicyEventLogs(t, "--log-level=info", "--enable-policy-event-logs", "deny-only", "--enable-ipv6=false")
+	assert.Error(t, err, "rejected wherever the flag appears")
+}
+
+// A bare flag followed by another flag is still true, and other leftover arguments are
+// returned rather than rejected, so deployments that pass them keep starting.
+func TestParseArgsLeftoverArguments(t *testing.T) {
+	cfg, rest, err := parseEnablePolicyEventLogs(t, "--enable-policy-event-logs", "--log-level=info")
 	require.NoError(t, err)
 	assert.True(t, cfg.EnablePolicyEventLogs)
 	assert.False(t, cfg.PolicyEventLogsDenyOnly)
-	assert.Equal(t, []string{"deny-only"}, rest)
+	assert.Equal(t, "info", cfg.LogLevel)
+	assert.Empty(t, rest)
+
+	cfg, rest, err = parseEnablePolicyEventLogs(t, "--enable-tcp-reset-on-deny=true", "stray")
+	require.NoError(t, err)
+	assert.True(t, cfg.EnableTCPResetOnDeny)
+	assert.Equal(t, []string{"stray"}, rest)
+
+	cfg, rest, err = parseEnablePolicyEventLogs(t, "--enable-policy-event-logs=deny-only")
+	require.NoError(t, err)
+	assert.True(t, cfg.PolicyEventLogsDenyOnly)
+	assert.Empty(t, rest)
 }

@@ -85,8 +85,9 @@ func (cfg *ControllerConfig) BindFlags(fs *pflag.FlagSet) {
 		"Set the controller maximum number of rotated log files to retain")
 	fs.IntVar(&cfg.MaxConcurrentReconciles, flagMaxConcurrentReconciles, defaultMaxConcurrentReconciles, ""+
 		"Maximum number of concurrent reconcile loops")
-	// A bare --enable-policy-event-logs means true, like a bool flag. Use the = form for
-	// other values: "--enable-policy-event-logs deny-only" does not take deny-only as the value.
+	// A bare --enable-policy-event-logs means true, like a bool flag. Other values need the
+	// = form. ParseArgs rejects "--enable-policy-event-logs deny-only", which would
+	// otherwise parse as true and leave deny-only as an ignored argument.
 	fs.VarPF(newPolicyEventLogsValue(&cfg.EnablePolicyEventLogs, &cfg.PolicyEventLogsDenyOnly), flagEnablePolicyEventLogs, "", ""+
 		"If enabled, policy decision logs will be collected & logged. Accepts true, false or deny-only. "+
 		"With deny-only, only DENY decisions are logged: the datapath does not emit ACCEPT events, so there are "+
@@ -113,6 +114,30 @@ func (cfg *ControllerConfig) ValidControllerFlags() error {
 		return errors.New("Invalid conntrack cache table size, should be between 32K and 1024K")
 	}
 	return nil
+}
+
+// ParseArgs parses the agent's command-line arguments (without the program name) into fs
+// and returns any arguments left after the flags.
+//
+// It fails when a bare --enable-policy-event-logs is followed by a separate word, as in
+// "--enable-policy-event-logs deny-only". pflag would read that as true and leave the word
+// as a positional argument, so the agent would log ACCEPT and DENY instead of what was
+// asked for. Other leftover arguments are returned, not rejected, so the caller can warn
+// without failing deployments that pass them today.
+func ParseArgs(fs *pflag.FlagSet, args []string) ([]string, error) {
+	bare := "--" + flagEnablePolicyEventLogs
+	for i, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == bare && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			return nil, fmt.Errorf("%s needs its value after =: use %s=%s, not a separate argument", bare, bare, args[i+1])
+		}
+	}
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	return fs.Args(), nil
 }
 
 // policyEventLogsValue is the value of --enable-policy-event-logs. It accepts every

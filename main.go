@@ -69,7 +69,7 @@ func init() {
 func main() {
 	initLogger := logger.New("info", "", logger.DEFAULT_LOG_FILE_MAX_SIZE, logger.DEFAULT_LOG_FILE_MAX_BACKUPS)
 
-	ctrlConfig, err := loadControllerConfig()
+	ctrlConfig, extraArgs, err := loadControllerConfig()
 	if err != nil {
 		initLogger.Errorf("unable to load policy endpoint controller config %v", err)
 		os.Exit(1)
@@ -79,6 +79,9 @@ func main() {
 	// Errorf, which writes out the buffered lines itself.
 	defer logger.Sync()
 	log.Infof("Starting network policy agent: %s, log level: %s", version.String(), ctrlConfig.LogLevel)
+	if len(extraArgs) > 0 {
+		log.Warnf("Ignoring unexpected command-line arguments %q", extraArgs)
+	}
 
 	ctrl.SetLogger(logger.GetControllerRuntimeLogger())
 	if ctrlConfig.EnableProfiling {
@@ -198,17 +201,19 @@ func main() {
 
 }
 
-// loadControllerConfig loads the controller configuration
-func loadControllerConfig() (config.ControllerConfig, error) {
+// loadControllerConfig loads the controller configuration. It also returns any
+// command-line arguments left after the flags, which main logs and otherwise ignores.
+func loadControllerConfig() (config.ControllerConfig, []string, error) {
 	controllerConfig := config.ControllerConfig{}
 	fs := pflag.NewFlagSet("", pflag.ExitOnError)
 	controllerConfig.BindFlags(fs)
 
-	if err := fs.Parse(os.Args); err != nil {
-		return controllerConfig, err
+	extra, err := config.ParseArgs(fs, os.Args[1:])
+	if err != nil {
+		return controllerConfig, nil, err
 	}
 
-	return controllerConfig, nil
+	return controllerConfig, extra, nil
 }
 
 func getNetworkPolicyConfigsFromIpamd(ctx context.Context, log logger.Logger) (string, bool, error) {

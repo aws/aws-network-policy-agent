@@ -44,7 +44,7 @@ Set this flag to `true` to enable the collection & logging of policy decision lo
 
 Set it to `deny-only` to log DENY verdicts only. The datapath does not emit ACCEPT events, so there are no ACCEPT flow lines and no ACCEPT CloudWatch events at any log level.
 
-Accepted values are `true`, `false` and `deny-only` (any case), plus the other spellings a Boolean flag accepts (`t`, `T`, `TRUE`, `True`, `1`, `f`, `F`, `FALSE`, `False`, `0`). Any other value, including `all` and `deny`, makes the agent exit at startup with an error. Pass the value with `=`, as in `--enable-policy-event-logs=deny-only`. Without `=`, `deny-only` is read as a separate argument and the flag is a plain `true`.
+Accepted values are `true`, `false` and `deny-only` (any case), plus the other spellings a Boolean flag accepts (`t`, `T`, `TRUE`, `True`, `1`, `f`, `F`, `FALSE`, `False`, `0`). Any other value, including `all` and `deny`, makes the agent exit at startup with an error. Pass the value with `=`, as in `--enable-policy-event-logs=deny-only`. A value separated by a space, as in `--enable-policy-event-logs deny-only`, makes the agent exit at startup.
 
 `deny-only` needs an agent image that includes it. An older agent exits on the value.
 
