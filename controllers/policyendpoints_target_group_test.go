@@ -52,7 +52,7 @@ func tgPortsOf(t *testing.T, rules []fwrp.EbpfFirewallRules) []int32 {
 func deriveRules(t *testing.T, pes map[types.NamespacedName]*policyk8sawsv1.PolicyEndpoint,
 	trigger, podIdentifier string) []fwrp.EbpfFirewallRules {
 	t.Helper()
-	r := NewPolicyEndpointsReconciler(&cacheReader{pes: pes}, benchNodeIP, nil, false)
+	r := NewPolicyEndpointsReconciler(&cacheReader{pes: pes}, benchNodeIP, nil)
 	ctx := context.Background()
 	_, _, _, _, _, err := r.deriveTargetPodsForParentNP(ctx, "np", "ns", trigger)
 	require.NoError(t, err)
@@ -139,7 +139,7 @@ func tgPeerPortsOf(t *testing.T, rules []fwrp.EbpfFirewallRules) []string {
 func deriveRulesAcrossNPs(t *testing.T, pes map[types.NamespacedName]*policyk8sawsv1.PolicyEndpoint,
 	parents []string, podIdentifier string) []fwrp.EbpfFirewallRules {
 	t.Helper()
-	r := NewPolicyEndpointsReconciler(&cacheReader{pes: pes}, benchNodeIP, nil, false)
+	r := NewPolicyEndpointsReconciler(&cacheReader{pes: pes}, benchNodeIP, nil)
 	ctx := context.Background()
 	for _, parent := range parents {
 		_, _, _, _, _, err := r.deriveTargetPodsForParentNP(ctx, parent, "ns", "")
