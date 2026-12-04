@@ -274,7 +274,7 @@ func publishDataToCloudwatch(ctx context.Context, message string) {
 
 // consumeNonDeny reports whether a non-DENY event produces any output.
 // Non-DENY flow lines are Debug lines and CloudWatch publishes non-DENY only at
-// debug, so above debug nothing uses them. With --policy-event-logs-scope=deny
+// debug, so above debug nothing uses them. With --enable-policy-event-logs=deny-only
 // they are not used either.
 func consumeNonDeny(debugEnabled, denyOnly bool) bool {
 	return debugEnabled && !denyOnly
@@ -286,7 +286,7 @@ func flowDebugEnabled() bool {
 }
 
 // AcceptEventsConsumed reports whether the agent uses ACCEPT events at all,
-// given the configured log level and --policy-event-logs-scope. When it
+// given the configured log level and --enable-policy-event-logs=deny-only. When it
 // returns false the datapath is told not to emit them; the event loop applies
 // the same rule to any that still arrive.
 func AcceptEventsConsumed(denyOnly bool) bool {
