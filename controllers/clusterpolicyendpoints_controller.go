@@ -345,21 +345,26 @@ func (r *ClusterPolicyEndpointsReconciler) configureClusterPolicyBPFProbes(podId
 
 func (r *ClusterPolicyEndpointsReconciler) updateClusterPolicyBPFMaps(podIdentifier string, ingressRules, egressRules []fwrp.EbpfFirewallRules) error {
 
-	state := ebpf.POLICIES_APPLIED
-
 	err := r.ebpfClient.UpdateClusterPolicyEbpfMaps(podIdentifier, ingressRules, egressRules)
 	if err != nil {
 		log().Errorf("Cluster Policy Map update(s) failed for podIdentifier %s: %v", podIdentifier, err)
 		return err
 	}
 
-	if len(ingressRules) == 0 && len(egressRules) == 0 {
-		// Default state for cluster network policies when no rules are applied
-		state = ebpf.DEFAULT_ALLOW
+	// The cluster tier passes on an empty cp map regardless of this state; it only feeds the
+	// conntrack value. Keeping an empty direction at DEFAULT_ALLOW makes that value change when
+	// the direction first gets rules, so established flows are re-evaluated instead of riding
+	// their old verdict.
+	ingressState := ebpf.POLICIES_APPLIED
+	if len(ingressRules) == 0 {
+		ingressState = ebpf.DEFAULT_ALLOW
+	}
+	egressState := ebpf.POLICIES_APPLIED
+	if len(egressRules) == 0 {
+		egressState = ebpf.DEFAULT_ALLOW
 	}
 
-	err = r.ebpfClient.UpdatePodStateEbpfMaps(podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, state, true, true)
-	if err != nil {
+	if err = ebpf.WritePodState(r.ebpfClient, podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ingressState, egressState); err != nil {
 		log().Errorf("Cluster Policy pod state maps update(s) failed for podIdentifier %s: %v", podIdentifier, err)
 		return err
 	}
