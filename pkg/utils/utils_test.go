@@ -723,6 +723,34 @@ func TestIsNonHostCIDR(t *testing.T) {
 			},
 			want: true,
 		},
+		{
+			name: "IPv6 Catch All IP Entry",
+			args: args{
+				ipAddr: "::/0",
+			},
+			want: true,
+		},
+		{
+			name: "IPv6 /32 prefix",
+			args: args{
+				ipAddr: "2001:db8::/32",
+			},
+			want: true,
+		},
+		{
+			name: "IPv4-mapped IPv6 Host IP Entry",
+			args: args{
+				ipAddr: "::ffff:10.1.2.3/128",
+			},
+			want: false,
+		},
+		{
+			name: "Not a CIDR",
+			args: args{
+				ipAddr: "10.1.2.3",
+			},
+			want: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
