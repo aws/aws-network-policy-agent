@@ -158,8 +158,8 @@ static __always_inline int send_reset(struct __sk_buff *skb, struct ethhdr *eth,
 }
 
 // Every deny path in the ingress program returns this instead of BPF_DROP, so
-// drop versus RST is decided in one place. Callers pass IPv4 packets without IP
-// options, as the programs' parsing assumes.
+// drop versus RST is decided in one place. A SYN with IP options is dropped
+// without a RST.
 static __always_inline int deny_verdict_v4(struct __sk_buff *skb)
 {
 	void *data = SKB_PACKET_PTR(skb, data);
