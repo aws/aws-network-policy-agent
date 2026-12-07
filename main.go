@@ -62,6 +62,7 @@ var (
 
 	fetchIpamdConfigs = getNetworkPolicyConfigsFromIpamd
 	ipamdRetryBackoff = time.Second
+	waitBeforeRetry   = sleepWithContext
 )
 
 const (
@@ -240,12 +241,21 @@ func getNetworkPolicyConfigsWithRetry(ctx context.Context, log logger.Logger) (s
 			return "", false, err
 		}
 		log.Warnf("ipamd is not ready (attempt %d of %d): %v. Retrying in %s", attempt+1, ipamdConfigMaxRetries+1, err, backoff)
-		select {
-		case <-ctx.Done():
-			return "", false, ctx.Err()
-		case <-time.After(backoff):
+		if err := waitBeforeRetry(ctx, backoff); err != nil {
+			return "", false, err
 		}
 		backoff = min(backoff*2, ipamdRetryMaxBackoff)
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 
