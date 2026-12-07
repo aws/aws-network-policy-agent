@@ -344,6 +344,7 @@ int handle_ingress(struct __sk_buff *skb)
 	struct conntrack_value *flow_val;
 	struct conntrack_key reverse_flow_key;
 	struct conntrack_value *reverse_flow_val;
+	bool is_tcp_syn = false;
 	void *data_end = (void *)(long)skb->data_end;
 	void *data = (void *)(long)skb->data;
 	__u8 dest_ip[4];
@@ -395,6 +396,7 @@ int handle_ingress(struct __sk_buff *skb)
 				}
 				l4_src_port = (((((unsigned short)(l4_tcp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->source) & 0xFF00) >> 8));
 				l4_dst_port = (((((unsigned short)(l4_tcp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->dest) & 0xFF00) >> 8));
+				is_tcp_syn = l4_tcp_hdr->syn && !l4_tcp_hdr->ack;
 				break;
 			case IPPROTO_UDP:
 				if (data + sizeof(*ip) + sizeof(*l4_udp_hdr) > data_end) {
@@ -506,7 +508,9 @@ int handle_ingress(struct __sk_buff *skb)
 		//Check if it's a response packet
 		reverse_flow_val = bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key);
 
-		if (reverse_flow_val != NULL) {
+		// A SYN without ACK opens a connection, so it is evaluated even when its
+		// reversed tuple is an allowed flow: the key has no direction or TCP state.
+		if (reverse_flow_val != NULL && !is_tcp_syn) {
 			// Stored in place through the map value pointer, as above.
 			reverse_flow_val->last_seen = bpf_ktime_get_ns();
 			return BPF_OK;
@@ -516,7 +520,8 @@ int handle_ingress(struct __sk_buff *skb)
 		int verdict = evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state);
 #ifdef NPA_CT_SHORTEN_ON_DENY
 		// A denied SYN leaves a kernel conntrack entry that is never answered.
-		if (verdict == BPF_DROP) {
+		// Skipped when the SYN hit a reverse flow: the kernel entry is the live connection's.
+		if (verdict == BPF_DROP && !bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key)) {
 			shorten_denied_syn_v4(skb);
 		}
 #endif
