@@ -37,19 +37,12 @@ func TestPolicySlices_Randomized(t *testing.T) {
 	}
 }
 
-// catchAllCIDR is appended by the reconciler for any direction that ends up with no rules
-// and no isolation -- which here means an identifier whose tracked PEs contributed nothing,
-// since the fixture leaves Spec.PodIsolation unset. Filtered out of the rule comparison so
-// the expected set stays a plain function of the selecting slices; whether a direction was
-// left unenforced is asserted through pod_state instead.
-const catchAllCIDR = "0.0.0.0/0"
-
+// policyCIDRs lists the CIDRs written for a direction. A direction with no rules and no
+// isolation is written as an empty rule set with pod_state DEFAULT_ALLOW, so the expected
+// set is a plain function of the selecting slices and no filtering is needed.
 func policyCIDRs(rules []fwrp.EbpfFirewallRules) []string {
 	out := make([]string, 0, len(rules))
 	for _, r := range rules {
-		if string(r.IPCidr) == catchAllCIDR {
-			continue
-		}
 		out = append(out, string(r.IPCidr))
 	}
 	return out
@@ -422,38 +415,35 @@ func runRandomizedPolicy(t *testing.T, seed int64) {
 				}
 			}
 
-			// The rule comparison above drops the catch-all, so it cannot tell an identifier
-			// that was correctly cleared from one left enforcing with an empty rule set. That
-			// distinction lives in pod_state, so assert it directly.
-			state, stateWritten := fx.bpf.PodStateByIdentifier[ebpf.PodStateKey{
-				PodIdentifier: id, MapKey: ebpf.POD_STATE_MAP_KEY}]
-			if !stateWritten {
-				if selectedHere {
-					t.Errorf("%s: %s is selected on this node but its pod_state was never written", phase, id)
-				}
-				continue
-			}
-			if selectedHere && state != ebpf.POLICIES_APPLIED {
-				t.Errorf("%s: %s is selected on this node but pod_state = %d, want POLICIES_APPLIED (%d)",
-					phase, id, state, ebpf.POLICIES_APPLIED)
-			}
-			if len(selectedBy) == 0 && local[w] && state != ebpf.DEFAULT_ALLOW {
-				t.Errorf("%s: no policy selects %s but pod_state = %d, want DEFAULT_ALLOW (%d)",
-					phase, id, state, ebpf.DEFAULT_ALLOW)
-			}
-			// An identifier left at POLICIES_APPLIED with an empty rule set makes the
-			// dataplane drop that whole direction, which is what the catch-all entry exists
-			// to prevent. Holds unconditionally here because the fixture leaves
+			// An empty rule set cannot tell an identifier that was correctly cleared from one
+			// left enforcing deny-all. That distinction lives in each direction's pod_state:
+			// a direction with rules is POLICIES_APPLIED, a direction without rules is
+			// DEFAULT_ALLOW. The latter holds unconditionally here because the fixture leaves
 			// Spec.PodIsolation unset, so a deliberate deny-all is never in play.
-			if state == ebpf.POLICIES_APPLIED {
-				for _, dir := range []struct {
-					name string
-					got  map[string][]fwrp.EbpfFirewallRules
-				}{{"ingress", fx.bpf.IngressByIdentifier}, {"egress", fx.bpf.EgressByIdentifier}} {
-					if rules, written := dir.got[id]; written && len(rules) == 0 {
-						t.Errorf("%s: %s is at POLICIES_APPLIED with an empty %s rule set, so all %s traffic is dropped",
-							phase, id, dir.name, dir.name)
+			stateKey := ebpf.PodStateKey{PodIdentifier: id, MapKey: ebpf.POD_STATE_MAP_KEY}
+			for _, dir := range []struct {
+				name  string
+				state map[ebpf.PodStateKey]int
+				want  []string
+			}{{"ingress", fx.bpf.IngressPodStateByIdentifier, wantIn}, {"egress", fx.bpf.EgressPodStateByIdentifier, wantEg}} {
+				state, stateWritten := dir.state[stateKey]
+				if !stateWritten {
+					if selectedHere {
+						t.Errorf("%s: %s is selected on this node but its %s pod_state was never written", phase, id, dir.name)
 					}
+					continue
+				}
+				switch {
+				case selectedHere && len(dir.want) > 0 && state != ebpf.POLICIES_APPLIED:
+					t.Errorf("%s: %s has %s rules but %s pod_state = %d, want POLICIES_APPLIED (%d)",
+						phase, id, dir.name, dir.name, state, ebpf.POLICIES_APPLIED)
+				case selectedHere && len(dir.want) == 0 && state != ebpf.DEFAULT_ALLOW:
+					t.Errorf("%s: %s has no %s rules and no isolation but %s pod_state = %d, want DEFAULT_ALLOW (%d); "+
+						"POLICIES_APPLIED over an empty map drops all %s traffic",
+						phase, id, dir.name, dir.name, state, ebpf.DEFAULT_ALLOW, dir.name)
+				case len(selectedBy) == 0 && local[w] && state != ebpf.DEFAULT_ALLOW:
+					t.Errorf("%s: no policy selects %s but %s pod_state = %d, want DEFAULT_ALLOW (%d)",
+						phase, id, dir.name, state, ebpf.DEFAULT_ALLOW)
 				}
 			}
 		}

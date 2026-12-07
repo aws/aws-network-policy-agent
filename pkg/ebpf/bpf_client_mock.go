@@ -49,6 +49,11 @@ type MockBpfClient struct {
 	LastPodStateKey int
 	LastPodState    int
 
+	// Per-direction pod states from the most recent POD_STATE_MAP_KEY writes.
+	// Updated each time UpdatePodStateEbpfMaps is called with updateIngress/updateEgress true.
+	LastIngressPodState int
+	LastEgressPodState  int
+
 	// Captured args from the most recent UpdateClusterPolicyEbpfMaps call, so tests can
 	// assert that the rules were actually cleared and not just that the call happened.
 	LastClusterPolicyIngressRules []fwrp.EbpfFirewallRules
@@ -93,6 +98,12 @@ type MockBpfClient struct {
 	IngressByIdentifier              map[string][]fwrp.EbpfFirewallRules
 	EgressByIdentifier               map[string][]fwrp.EbpfFirewallRules
 	PodStateByIdentifier             map[PodStateKey]int
+	// Per-direction pod state maps. Separated so tests can assert which direction
+	// got which state without overwriting each other (the same mapKey is used for both).
+	IngressPodStateByIdentifier   map[PodStateKey]int
+	EgressPodStateByIdentifier    map[PodStateKey]int
+	IngressCpPodStateByIdentifier map[PodStateKey]int
+	EgressCpPodStateByIdentifier  map[PodStateKey]int
 
 	// Entries the eBPF map already holds, which survive Reset because they model map
 	// contents rather than recorded calls. CreatePodStateEbpfEntryIfNotExists uses
@@ -116,6 +127,12 @@ func (m *MockBpfClient) Reset() {
 	m.AttachedPods = nil
 	m.LastIngressRules = nil
 	m.LastEgressRules = nil
+	m.LastIngressPodState = 0
+	m.LastEgressPodState = 0
+	m.IngressPodStateByIdentifier = nil
+	m.EgressPodStateByIdentifier = nil
+	m.IngressCpPodStateByIdentifier = nil
+	m.EgressCpPodStateByIdentifier = nil
 	m.LastClusterPolicyIngressRules = nil
 	m.LastClusterPolicyEgressRules = nil
 	m.ClusterPolicyIngressByIdentifier = nil
@@ -183,6 +200,26 @@ func (m *MockBpfClient) ForgetIdentifier(podIdentifier string) {
 			delete(m.PodStateByIdentifier, k)
 		}
 	}
+	for k := range m.IngressPodStateByIdentifier {
+		if k.PodIdentifier == podIdentifier {
+			delete(m.IngressPodStateByIdentifier, k)
+		}
+	}
+	for k := range m.EgressPodStateByIdentifier {
+		if k.PodIdentifier == podIdentifier {
+			delete(m.EgressPodStateByIdentifier, k)
+		}
+	}
+	for k := range m.IngressCpPodStateByIdentifier {
+		if k.PodIdentifier == podIdentifier {
+			delete(m.IngressCpPodStateByIdentifier, k)
+		}
+	}
+	for k := range m.EgressCpPodStateByIdentifier {
+		if k.PodIdentifier == podIdentifier {
+			delete(m.EgressCpPodStateByIdentifier, k)
+		}
+	}
 }
 
 func (m *MockBpfClient) UpdateEbpfMaps(podIdentifier string, ingressFirewallRules []fwrp.EbpfFirewallRules, egressFirewallRules []fwrp.EbpfFirewallRules) error {
@@ -230,6 +267,37 @@ func (m *MockBpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, st
 		return m.UpdatePodStateEbpfMapsErr
 	}
 	m.recordPodState(podIdentifier, key, state)
+	k := PodStateKey{PodIdentifier: podIdentifier, MapKey: key}
+	if key == POD_STATE_MAP_KEY {
+		if updateIngress {
+			m.LastIngressPodState = state
+			if m.IngressPodStateByIdentifier == nil {
+				m.IngressPodStateByIdentifier = map[PodStateKey]int{}
+			}
+			m.IngressPodStateByIdentifier[k] = state
+		}
+		if updateEgress {
+			m.LastEgressPodState = state
+			if m.EgressPodStateByIdentifier == nil {
+				m.EgressPodStateByIdentifier = map[PodStateKey]int{}
+			}
+			m.EgressPodStateByIdentifier[k] = state
+		}
+	}
+	if key == CLUSTER_POLICY_POD_STATE_MAP_KEY {
+		if updateIngress {
+			if m.IngressCpPodStateByIdentifier == nil {
+				m.IngressCpPodStateByIdentifier = map[PodStateKey]int{}
+			}
+			m.IngressCpPodStateByIdentifier[k] = state
+		}
+		if updateEgress {
+			if m.EgressCpPodStateByIdentifier == nil {
+				m.EgressCpPodStateByIdentifier = map[PodStateKey]int{}
+			}
+			m.EgressCpPodStateByIdentifier[k] = state
+		}
+	}
 	return nil
 
 }
