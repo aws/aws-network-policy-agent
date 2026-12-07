@@ -228,8 +228,7 @@ static __always_inline int deny_verdict_v4(struct __sk_buff *skb)
 	return send_reset(skb, &eth, &rst, sizeof(rst), &pending);
 }
 
-// As deny_verdict_v4, for IPv6 packets whose next header is TCP (the programs
-// don't parse extension headers).
+// As deny_verdict_v4, for IPv6.
 static __always_inline int deny_verdict_v6(struct __sk_buff *skb)
 {
 	void *data = SKB_PACKET_PTR(skb, data);

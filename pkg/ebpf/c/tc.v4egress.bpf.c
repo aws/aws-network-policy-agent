@@ -201,7 +201,7 @@ static __always_inline int evaluateNamespacePolicyByLookUp(struct keystruct trie
 	}
 
 	for (int i = 0; i < MAX_PORT_PROTOCOL; i++, trie_val++){
-		if (trie_val->protocol == RESERVED_IP_PROTOCOL) {
+		if (trie_val->protocol == RESERVED_IP_PROTOCOL || trie_val->protocol == 0) {
 			return ACTION_DENY;
 		}
 		
@@ -280,7 +280,9 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 					bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 				evt->verdict = 1;
 				evt->tier = ADMIN_TIER;
-				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				if (policy_scope_allows_accept()) {
+					bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				}
 				return BPF_OK;
 			}
 			default:
@@ -297,7 +299,9 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 				bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0); // 0 - BPF_ANY
 			evt->verdict = 1;
 			evt->tier = NETWORK_POLICY_TIER;
-			bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+			if (policy_scope_allows_accept()) {
+				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+			}
 			return BPF_OK;
 		}
 		case ACTION_DENY:{
@@ -324,7 +328,9 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 					bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 				evt->verdict = 1;
 				evt->tier = BASELINE_TIER;
-				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				if (policy_scope_allows_accept()) {
+					bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				}
 				return BPF_OK;
 			}
 			case ACTION_PASS: {
@@ -335,7 +341,9 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 						bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 					evt->verdict = 1;
 					evt->tier = DEFAULT_TIER;
-					bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+					if (policy_scope_allows_accept()) {
+						bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+					}
 					return BPF_OK;
 					}
 				case DEFAULT_DENY: {
@@ -371,6 +379,22 @@ int handle_egress(struct __sk_buff *skb)
 	__builtin_memset(&src_ip, 0, sizeof(src_ip));
 	__builtin_memset(&reverse_flow_key, 0, sizeof(reverse_flow_key));
 
+	/* Linearize the L2+L3+L4 headers so a packet whose headers sit in
+	 * non-linear skb frags reaches the policy evaluator: the verifier can
+	 * read only [skb->data, skb->data_end), which covers only the linear
+	 * region. The pre-check keeps already-linear packets on the direct
+	 * fast path, so the helper (and its clone-copy / allocation via
+	 * skb_ensure_writable) only runs when needed. Fail closed on helper
+	 * error, then re-derive data/data_end. */
+	__u32 need = sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct tcphdr);
+	if (need > skb->len)
+		need = skb->len;
+	if (data + need > data_end) {
+		if (bpf_skb_pull_data(skb, need) < 0)
+			return BPF_DROP;
+		data_end = (void *)(long)skb->data_end;
+		data = (void *)(long)skb->data;
+	}
 
 	struct ethhdr *ether = data;
 	if (data + sizeof(*ether) > data_end) {

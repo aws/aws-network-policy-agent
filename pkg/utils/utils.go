@@ -4,9 +4,9 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"unsafe"
 
@@ -352,7 +352,7 @@ func ComputeTrieValueForCPE(l4Info []L4Rule) []byte {
 		action := deriveActionValueForCPE(l4Entry.Action)
 		priority := l4Entry.Priority*10 + action
 
-		log().Infof("L4 values: protocol: %v startPort: %v endPort: %v action: %v, priority: %v", protocol, startPort, endPort, l4Entry.Action, priority)
+		log().Debugf("L4 values: protocol: %v startPort: %v endPort: %v action: %v, priority: %v", protocol, startPort, endPort, l4Entry.Action, priority)
 		binary.LittleEndian.PutUint32(value[startOffset:startOffset+4], uint32(protocol))
 		startOffset += 4
 		binary.LittleEndian.PutUint32(value[startOffset:startOffset+4], uint32(priority))
@@ -480,14 +480,6 @@ func deriveProtocolValue(l4Info v1alpha1.Port, allowAll, denyAll bool) int {
 	return protocol
 }
 
-// IsFileExistsError reports whether err is EEXIST, as returned by netlink when a
-// tc filter or qdisc already exists. netlink appends the kernel's extended ack
-// message to the errno when error reporting is on, so compare the errno, not the
-// text.
-func IsFileExistsError(err error) bool {
-	return errors.Is(err, unix.EEXIST)
-}
-
 func IsInvalidFilterListError(error string) bool {
 	errCode := strings.Split(error, ":")
 	if errCode[0] == ErrInvalidFilterList {
@@ -512,13 +504,16 @@ func IsNodeIP(nodeIP string, ipCidr string) bool {
 	return false
 }
 
+// IsNonHostCIDR reports whether ipAddr is a CIDR covering more than one
+// address: its prefix is shorter than its own family's address length, /32
+// for IPv4 and /128 for IPv6. An IPv6 /32 is a network. It returns false for
+// input that is not a CIDR.
 func IsNonHostCIDR(ipAddr string) bool {
-	ipSplit := strings.Split(ipAddr, "/")
-	//Ignore Catch All IP entry as well
-	if ipSplit[1] != "32" && ipSplit[1] != "128" {
-		return true
+	prefix, err := netip.ParsePrefix(ipAddr)
+	if err != nil {
+		return false
 	}
-	return false
+	return prefix.Bits() < prefix.Addr().BitLen()
 }
 
 func ConvByteArrayToIP(ipInInt uint32) string {
@@ -533,10 +528,6 @@ func ConvIntToIPv4(ipaddr uint32) net.IP {
 	return ip
 }
 
-func ConvIPv4ToInt(ipaddr net.IP) uint32 {
-	return uint32(ipaddr[0])<<24 | uint32(ipaddr[1])<<16 | uint32(ipaddr[2])<<8 | uint32(ipaddr[3])
-}
-
 func ConvIntToIPv4NetworkOrder(ipaddr uint32) net.IP {
 	ip := make(net.IP, 4)
 	binary.BigEndian.PutUint32(ip, ipaddr)
@@ -546,11 +537,6 @@ func ConvIntToIPv4NetworkOrder(ipaddr uint32) net.IP {
 func ConvByteToIPv6(ipaddr [16]byte) net.IP {
 	ip := net.IP(ipaddr[:])
 	return ip
-}
-
-func ConvIPv6ToByte(ipaddr net.IP) []byte {
-	ipaddrBytes := ipaddr.To16()
-	return ipaddrBytes
 }
 
 type ConntrackKeyV6 struct {
