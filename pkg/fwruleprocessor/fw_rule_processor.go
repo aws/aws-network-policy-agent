@@ -220,19 +220,23 @@ func (f *FirewallRuleProcessor) canonicalizeExcept(cidr string) (netip.Prefix, b
 	if err != nil {
 		return netip.Prefix{}, false, fmt.Errorf("except %q is not a valid CIDR: %v", cidr, err)
 	}
-	addr := prefix.Addr()
+	// The family check must use the masked address: masking a v4-mapped except
+	// shorter than /96 (e.g. ::ffff:10.1.2.3/80) zeroes the ffff marker, so the
+	// except denotes a native IPv6 range, not an IPv4 one.
+	masked := prefix.Masked()
+	addr := masked.Addr()
 
 	switch {
 	case !f.enableIPv6 && (addr.Is4() || addr.Is4In6()):
 		// IPv4 cluster: a native or IPv4-mapped except is an IPv4 range, keyed in IPv4 form.
-		return canonicalPrefix(prefix), true, nil
+		return canonicalPrefix(masked), true, nil
 	case f.enableIPv6 && addr.Is4In6():
-		// IPv6 cluster: keep the 16-byte form and the original mask. Unmapping
-		// would produce an IPv4 key, which collides with native IPv4 keys.
-		return prefix.Masked(), true, nil
+		// IPv6 cluster: keep the 16-byte form and the mask. Unmapping would
+		// produce an IPv4 key, which collides with native IPv4 keys.
+		return masked, true, nil
 	case f.enableIPv6 && addr.Is6() && !addr.Is4In6():
 		// IPv6 cluster: a native IPv6 except is keyed by its canonical form.
-		return prefix.Masked(), true, nil
+		return masked, true, nil
 	}
 	// The other family can't narrow a rule of this cluster's family, so skipping it is safe.
 	log().Debugf("Skipping except CIDR %s: address family does not match the cluster", cidr)

@@ -1262,6 +1262,21 @@ func TestComputeMapEntries_ExceptFamilyHandling(t *testing.T) {
 			want:  map[string]string{v4Node + "/32": "any", "10.0.0.0/8": "tcp/80", "10.1.2.3/32": "deny"},
 		},
 		{
+			name:  "ipv4 mapped except shorter than /96 is native IPv6 and is skipped",
+			rules: []EbpfFirewallRules{{IPCidr: "10.0.0.0/8", Except: except("::ffff:10.1.2.3/80"), L4Info: tcp(80)}},
+			want:  map[string]string{v4Node + "/32": "any", "10.0.0.0/8": "tcp/80"},
+		},
+		{
+			name:  "ipv4 mapped /0 except is skipped and cannot alias the 0.0.0.0/0 key",
+			rules: []EbpfFirewallRules{{IPCidr: "0.0.0.0/0", Except: except("::ffff:10.1.2.3/0"), L4Info: tcp(80)}},
+			want:  map[string]string{v4Node + "/32": "any", "0.0.0.0/0": "tcp/80"},
+		},
+		{
+			name:  "ipv4 mapped /96 except is the whole IPv4 space",
+			rules: []EbpfFirewallRules{{IPCidr: "10.0.0.0/8", Except: except("::ffff:10.1.2.3/96"), L4Info: tcp(80)}},
+			want:  map[string]string{v4Node + "/32": "any", "10.0.0.0/8": "tcp/80", "0.0.0.0/0": "deny"},
+		},
+		{
 			name:  "rule with an unparseable except is dropped",
 			rules: []EbpfFirewallRules{{IPCidr: "10.0.0.0/8", Except: except("not-a-cidr"), L4Info: tcp(80)}},
 			want:  map[string]string{v4Node + "/32": "any"},
