@@ -2,9 +2,12 @@ package fwruleprocessor
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-network-policy-agent/api/v1alpha1"
@@ -154,5 +157,97 @@ func TestCompilationRejectsInvalidNodeCIDRs(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// legacyCanonicalizeExcept is the except handling as it was before firewall
+// rule compilation was keyed by netip.Prefix, copied from that revision and
+// kept as a reference oracle. net.ParseCIDR returns the already-masked network
+// address in ipNet.IP, so this version decided the address family on the
+// masked form as a side effect of the API.
+func legacyCanonicalizeExcept(cidr string, enableIPv6 bool) (string, bool, error) {
+	if !strings.Contains(cidr, "/") {
+		if strings.Contains(cidr, ":") {
+			cidr += "/128"
+		} else {
+			cidr += "/32"
+		}
+	}
+	_, ipNet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return "", false, fmt.Errorf("except %q is not a valid CIDR: %v", cidr, err)
+	}
+	addr, _ := netip.AddrFromSlice(ipNet.IP)
+	ones, _ := ipNet.Mask.Size()
+
+	switch {
+	case !enableIPv6 && (addr.Is4() || addr.Is4In6()):
+		return ipNet.String(), true, nil
+	case enableIPv6 && addr.Is4In6():
+		return netip.PrefixFrom(addr, ones).String(), true, nil
+	case enableIPv6 && addr.Is6() && !addr.Is4In6():
+		return ipNet.String(), true, nil
+	}
+	return "", false, nil
+}
+
+// TestCanonicalizeExceptMatchesLegacy differentially checks the netip-based
+// except handling against the previous net.ParseCIDR-based implementation
+// across both cluster families, every prefix length, bare addresses and
+// malformed input: both must make the same accept/reject/error decision, and
+// accepted excepts must encode to the same BPF key. This pins down semantics
+// the old API provided implicitly (such as masking before the family check)
+// that a type-level refactor can silently drop.
+func TestCanonicalizeExceptMatchesLegacy(t *testing.T) {
+	bases := []string{
+		"10.0.0.0", "10.161.255.255", "0.0.0.0", "255.255.255.255", "192.168.1.5",
+		"::ffff:10.1.2.3", "::ffff:0:0", "::ffff:255.255.255.255",
+		"2001:db8::1", "::", "::1", "fe80::1", "ff02::2",
+	}
+	inputs := []string{"", "not-a-cidr", "/24", "10.0.0.0/", "300.1.2.3/8", "10.1.2.3/024", "2001:db8::/064"}
+	for _, base := range bases {
+		inputs = append(inputs, base) // bare address
+		for mask := 0; mask <= 128; mask++ {
+			inputs = append(inputs, fmt.Sprintf("%s/%d", base, mask))
+		}
+	}
+
+	for _, enableIPv6 := range []bool{false, true} {
+		f := &FirewallRuleProcessor{enableIPv6: enableIPv6}
+		for _, input := range inputs {
+			wantStr, wantOK, wantErr := legacyCanonicalizeExcept(input, enableIPv6)
+			gotPrefix, gotOK, gotErr := f.canonicalizeExcept(input)
+
+			if (gotErr != nil) != (wantErr != nil) || gotOK != wantOK {
+				t.Fatalf("ipv6=%v except %q: got (ok=%v, err=%v), legacy (ok=%v, err=%v)",
+					enableIPv6, input, gotOK, gotErr, wantOK, wantErr)
+			}
+			if !gotOK {
+				continue
+			}
+
+			_, wantNet, err := net.ParseCIDR(wantStr)
+			if err != nil {
+				t.Fatalf("ipv6=%v except %q: legacy result %q does not re-parse: %v", enableIPv6, input, wantStr, err)
+			}
+			wantKey := utils.ComputeTrieKey(*wantNet, enableIPv6)
+			gotKey := utils.ComputeTrieKeyFromPrefix(gotPrefix, enableIPv6)
+			if !bytes.Equal(wantKey, gotKey) {
+				t.Fatalf("ipv6=%v except %q: key %x (prefix %s), legacy key %x (%q)",
+					enableIPv6, input, gotKey, gotPrefix, wantKey, wantStr)
+			}
+
+			// Independent invariants, not derived from the legacy oracle: an
+			// accepted except is masked and belongs to the cluster's family.
+			if gotPrefix != gotPrefix.Masked() {
+				t.Fatalf("ipv6=%v except %q: accepted prefix %s has host bits set", enableIPv6, input, gotPrefix)
+			}
+			if !enableIPv6 && !gotPrefix.Addr().Is4() {
+				t.Fatalf("ipv6=%v except %q: accepted non-IPv4 prefix %s in an IPv4 cluster", enableIPv6, input, gotPrefix)
+			}
+			if enableIPv6 && !gotPrefix.Addr().Is6() {
+				t.Fatalf("ipv6=%v except %q: accepted non-IPv6 prefix %s in an IPv6 cluster", enableIPv6, input, gotPrefix)
+			}
+		}
 	}
 }
