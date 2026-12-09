@@ -111,7 +111,7 @@ func TestIPv4FragmentPortsKernel(t *testing.T) {
 			// flow whose key the test can read. A denied packet records none.
 			writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 			writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
-			require.NoError(t, writeTCConfig(progs.config, false))
+			require.NoError(t, writeTCConfig(progs.config, false, POLICY_EVENT_SCOPE_ALL))
 
 			for _, d := range []struct {
 				name     string
@@ -161,8 +161,8 @@ func TestIPv4FragmentPortsKernel(t *testing.T) {
 				clearMap(t, progs.pending)
 				writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, DEFAULT_DENY)
 				defer writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
-				require.NoError(t, writeTCConfig(progs.config, true))
-				defer func() { require.NoError(t, writeTCConfig(progs.config, false)) }()
+				require.NoError(t, writeTCConfig(progs.config, true, POLICY_EVENT_SCOPE_ALL))
+				defer func() { require.NoError(t, writeTCConfig(progs.config, false, POLICY_EVENT_SCOPE_ALL)) }()
 
 				frag := ipv4Fragment{src: fam.client, dst: fam.pod, fragOff: fragOffNonFirst, payloadAtL4: true}
 				verdict, _ := testRun(t, progs.ingressFD, frag.packet())

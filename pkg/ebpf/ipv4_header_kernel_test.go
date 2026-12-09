@@ -111,7 +111,7 @@ func TestIPv4HeaderParseKernel(t *testing.T) {
 			writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 			// Keep the RST answer off, so a rejected packet is a plain drop
 			// rather than TC_ACT_REDIRECT.
-			require.NoError(t, writeTCConfig(progs.config, false))
+			require.NoError(t, writeTCConfig(progs.config, false, POLICY_EVENT_SCOPE_ALL))
 
 			directions := []struct {
 				name     string
