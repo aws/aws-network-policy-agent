@@ -105,8 +105,13 @@ Type: String
 Default: debug
 
 Sets the logging verbosity for the Network Policy Agent. Valid options are: debug, info, warn, error.
-DENY flow logs are always logged, regardless of the log level.
-ACCEPT flow logs are logged only at debug level, and only if --enable-policy-event-logs is set to `true`. With `--enable-policy-event-logs=deny-only`, ACCEPT flow logs are not emitted at any log level.
+
+Policy decision logs (see `enable-policy-event-logs`) share this level, because they are written to `network-policy-agent.log` through the same logger:
+- DENY flow logs are written at `info`, so they appear in the log file only at `debug` and `info`. At `warn` and `error` they are not written to the file.
+- ACCEPT flow logs are written at `debug`, so they appear only at `debug`, and only if `--enable-policy-event-logs` is set to `true`. With `--enable-policy-event-logs=deny-only`, ACCEPT flow logs are not emitted at any log level.
+- CloudWatch delivery (`--enable-cloudwatch-logs`) does not go through the logger and is not affected by this level. DENY events reach CloudWatch at every log level.
+
+To keep DENY flow logs in the file while reducing agent diagnostics, use `info`.
 
 #### `conntrack-cache-cleanup-period` (from v1.0.7+)
 
