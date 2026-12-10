@@ -49,4 +49,21 @@ static __always_inline void __emit_deny_event(void *evt, __u32 len, const __u8 *
 // evt is a pointer to the program's struct data_t.
 #define emit_deny_event(evt) __emit_deny_event((evt), sizeof(*(evt)), &(evt)->is_egress)
 
+
+// Verdict for a v4 packet too short to hold its L4 header. A packet at fragment
+// offset 0 is a first fragment or an unfragmented packet, so the header should
+// be there: allowing it would skip the policy lookup altogether, so drop it. A
+// later fragment has no L4 header by design, and dropping it would lose the
+// whole datagram, so it keeps passing.
+#define IPV4_FRAG_OFFSET_BITS 0x1fff
+static __always_inline int ipv4_short_l4_verdict(struct iphdr *ip)
+{
+	// frag_off is big-endian; __builtin_bswap16 resolves at compile time and
+	// needs no BPF helper, so this header can be included early.
+	if (__builtin_bswap16(ip->frag_off) & IPV4_FRAG_OFFSET_BITS) {
+		return BPF_OK;
+	}
+	return BPF_DROP;
+}
+
 #endif
