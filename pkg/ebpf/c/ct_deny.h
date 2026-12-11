@@ -123,8 +123,8 @@ static __always_inline void shorten_denied_ct_v6(struct __sk_buff *skb, struct i
 // They re-read the headers from skb, so nothing from the program's own parse
 // has to stay live across the policy evaluation before the drop. Keeping those
 // values live multiplied the verifier's states and slowed loading the program
-// (on kernel 6.18, to twice the regular program's load time). They assume the
-// same layout the programs parse: TCP right after a fixed-size IP header.
+// (on kernel 6.18, to twice the regular program's load time). They handle only
+// TCP right after a fixed-size IP header and skip any other packet.
 static __always_inline void shorten_denied_syn_v4(struct __sk_buff *skb)
 {
 	void *data = (void *)(long)skb->data;
@@ -135,7 +135,7 @@ static __always_inline void shorten_denied_syn_v4(struct __sk_buff *skb)
 	if ((void *)(tcp + 1) > data_end)
 		return;
 	// Only a pure SYN's entry is unanswered; see the callers.
-	if (ip->protocol != IPPROTO_TCP || !tcp->syn || tcp->ack)
+	if (ip->ihl != 5 || ip->protocol != IPPROTO_TCP || !tcp->syn || tcp->ack)
 		return;
 	shorten_denied_ct_v4(skb, ip->saddr, ip->daddr, tcp->source, tcp->dest);
 }

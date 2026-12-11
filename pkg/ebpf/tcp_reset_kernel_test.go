@@ -662,7 +662,7 @@ type namedPacket struct {
 }
 
 // newConnectionVariants are SYNs without ACK on s's tuple that also carry
-// other flags.
+// other flags or, for IPv4, IP options.
 func newConnectionVariants(s tcpSegment) []namedPacket {
 	var out []namedPacket
 	for _, v := range []struct {
@@ -671,6 +671,11 @@ func newConnectionVariants(s tcpSegment) []namedPacket {
 	}{{"SYN+FIN", tcpFlagSyn | tcpFlagFin}, {"SYN+RST", tcpFlagSyn | tcpFlagRst}, {"SYN+PSH+URG", tcpFlagSyn | tcpFlagPsh | tcpFlagUrg}} {
 		s.flags = v.flags
 		out = append(out, namedPacket{v.name, s.packet()})
+	}
+	if s.src.Addr().Is4() {
+		s.flags = tcpFlagSyn
+		out = append(out, namedPacket{"SYN with IP options", withIPv4Options(s.packet(), 4, 0)},
+			namedPacket{"SYN with a header shorter than the fixed header", withIPv4HeaderLen(s.packet(), 4)})
 	}
 	return out
 }
