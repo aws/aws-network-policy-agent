@@ -1474,6 +1474,34 @@ func TestBpfClient_AttacheBPFProbes_ReportsFreshLoadAfterLastPodDeleted(t *testi
 	assert.False(t, first)
 }
 
+func TestUpdateClusterPolicyEbpfMapsKeepsLastDenyOnCompileError(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	const id = "pod"
+	rules := []fwrp.EbpfFirewallRules{{IPCidr: "192.0.2.5/32", Action: v1alpha1.ClusterNetworkPolicyRuleActionDeny}}
+	want, err := client.fwRuleProcessor.ComputeClusterPolicyMapEntriesFromEndpointRules(rules)
+	require.NoError(t, err)
+	ingress, ingressKernel := newTestMap(want)
+	egress, egressKernel := newTestMap(nil)
+	client.clusterPolicyIngressInMemoryMap.Store(id, ingress)
+	client.clusterPolicyEgressInMemoryMap.Store(id, egress)
+	client.policyEndpointeBPFContext.Store(id, BPFContext{
+		ingressPgmInfo: goelf.BpfData{
+			Program: goebpfprogs.BpfProgram{ProgFD: 1},
+			Maps:    map[string]goebpfmaps.BpfMap{utils.TC_CLUSTER_POLICY_INGRESS_MAP: *ingress.GetUnderlyingMap()},
+		},
+		egressPgmInfo: goelf.BpfData{
+			Program: goebpfprogs.BpfProgram{ProgFD: 2},
+			Maps:    map[string]goebpfmaps.BpfMap{utils.TC_CLUSTER_POLICY_EGRESS_MAP: *egress.GetUnderlyingMap()},
+		},
+	})
+
+	invalid := []fwrp.EbpfFirewallRules{{IPCidr: "invalid", Action: v1alpha1.ClusterNetworkPolicyRuleActionDeny}}
+	err = client.UpdateClusterPolicyEbpfMaps(id, invalid, rules)
+	require.ErrorContains(t, err, "ingress")
+	assert.Equal(t, want, ingressKernel.entries)
+	assert.Equal(t, want, egressKernel.entries)
+}
+
 // The pod-state writers go through the context's map FDs, which a concurrent
 // CNI DEL closes; they must wait for the identifier lock too.
 func TestBpfClient_PodStateWritersWaitForPodIdentifierLock(t *testing.T) {

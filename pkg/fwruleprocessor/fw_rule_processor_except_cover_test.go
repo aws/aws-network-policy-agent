@@ -2,7 +2,6 @@ package fwruleprocessor
 
 import (
 	"fmt"
-
 	"net/netip"
 	"strings"
 	"testing"

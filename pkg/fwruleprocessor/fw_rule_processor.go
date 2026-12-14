@@ -88,7 +88,8 @@ func (f *FirewallRuleProcessor) ComputeMapEntriesFromEndpointRules(firewallRules
 	value := utils.ComputeTrieValue([]v1alpha1.Port{}, true, false)
 	firewallMap[f.nodeKey] = value
 
-	rules := f.parseRules(firewallRules)
+	// NetworkPolicy rules only grant access; invalid rules contribute no ports.
+	rules, _ := f.parseRules(firewallRules)
 	sortFirewallRulesByPrefixLength(rules)
 
 	for _, firewallRule := range rules {
@@ -194,12 +195,8 @@ func (f *FirewallRuleProcessor) canonicalizeExcept(cidr string) (netip.Prefix, b
 	case !f.enableIPv6 && (addr.Is4() || addr.Is4In6()):
 		// IPv4 cluster: a native or IPv4-mapped except is an IPv4 range, keyed in IPv4 form.
 		return canonicalPrefix(masked), true, nil
-	case f.enableIPv6 && addr.Is4In6():
-		// IPv6 cluster: keep the 16-byte form and the mask. Unmapping would
-		// produce an IPv4 key, which collides with native IPv4 keys.
-		return masked, true, nil
-	case f.enableIPv6 && addr.Is6() && !addr.Is4In6():
-		// IPv6 cluster: a native IPv6 except is keyed by its canonical form.
+	case f.enableIPv6 && addr.Is6():
+		// IPv6 trie keys keep all 16 bytes, including the IPv4-mapped prefix.
 		return masked, true, nil
 	}
 	// The other family can't narrow a rule of this cluster's family, so skipping it is safe.
@@ -221,7 +218,7 @@ func addCatchAllL4Entry(firewallRule *EbpfFirewallRules) {
 	catchAllL4Entry := v1alpha1.Port{
 		Protocol: &CATCH_ALL_PROTOCOL,
 	}
-	firewallRule.L4Info = append(firewallRule.L4Info, catchAllL4Entry)
+	firewallRule.L4Info = append(slices.Clip(firewallRule.L4Info), catchAllL4Entry)
 }
 
 // cidrContribution keeps a rule's exceptions paired with its own ports.
@@ -317,7 +314,10 @@ func (f *FirewallRuleProcessor) ComputeClusterPolicyMapEntriesFromEndpointRules(
 	firewallMap[f.nodeKey] = value
 
 	// Step 1: Sort by CIDR length
-	rules := f.parseRules(firewallRules)
+	rules, err := f.parseRules(firewallRules)
+	if err != nil {
+		return nil, err
+	}
 	sortFirewallRulesByPrefixLength(rules)
 
 	// Step 2-3: Process each CIDR and handle overlaps
@@ -373,18 +373,25 @@ func (f *FirewallRuleProcessor) ComputeClusterPolicyMapEntriesFromEndpointRules(
 	return firewallMap, nil
 }
 
-// parseRules parses and canonicalizes each rule's CIDR exactly once. A rule
-// whose CIDR can't be parsed is dropped here, before its excepts are tracked,
-// so it adds no deny entries of its own. The caller's slice is never modified.
-func (f *FirewallRuleProcessor) parseRules(rules []EbpfFirewallRules) []parsedFirewallRule {
+// parseRules returns valid rules and any malformed cluster-policy deny that would
+// make a partial refresh unsafe. NetworkPolicy has no deny action.
+func (f *FirewallRuleProcessor) parseRules(rules []EbpfFirewallRules) ([]parsedFirewallRule, error) {
 	parsed := make([]parsedFirewallRule, 0, len(rules))
+	var denyErr error
 	for _, rule := range rules {
 		cidr := string(rule.IPCidr)
 		if !strings.Contains(cidr, "/") {
-			cidr += f.hostMask
+			mask := f.hostMask
+			if f.enableIPv6 && !strings.Contains(cidr, ":") {
+				mask = "/32" // A bare IPv4 peer is valid and will be filtered by family.
+			}
+			cidr += mask
 		}
 		prefix, err := parsePrefix(cidr)
 		if err != nil {
+			if rule.Action == v1alpha1.ClusterNetworkPolicyRuleActionDeny && denyErr == nil {
+				denyErr = fmt.Errorf("invalid cluster policy Deny CIDR %q: %w", rule.IPCidr, err)
+			}
 			log().Errorf("Skipping rule %s: not a valid CIDR: %v", rule.IPCidr, err)
 			continue
 		}
@@ -393,7 +400,7 @@ func (f *FirewallRuleProcessor) parseRules(rules []EbpfFirewallRules) []parsedFi
 			prefix:            canonicalPrefix(prefix),
 		})
 	}
-	return parsed
+	return parsed, denyErr
 }
 
 func parsePrefix(cidr string) (netip.Prefix, error) {

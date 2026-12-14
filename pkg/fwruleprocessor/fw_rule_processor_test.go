@@ -427,7 +427,8 @@ func TestFWRuleProcessor_SortFirewallRulesByPrefixLength(t *testing.T) {
 			copy(inputCopy, tt.inputRules)
 
 			// Call the function being tested
-			parsed := NewFirewallRuleProcessor("", tt.hostMask, false).parseRules(inputCopy)
+			parsed, err := NewFirewallRuleProcessor("", tt.hostMask, false).parseRules(inputCopy)
+			assert.NoError(t, err)
 			sortFirewallRulesByPrefixLength(parsed)
 			sorted := make([]EbpfFirewallRules, len(parsed))
 			for i, rule := range parsed {
@@ -523,7 +524,8 @@ func TestFWRuleProcessor_SortFirewallRulesByPrefixLengthWithL4Info(t *testing.T)
 			copy(inputCopy, tt.inputRules)
 
 			// Call the function being tested
-			parsed := NewFirewallRuleProcessor("", tt.hostMask, false).parseRules(inputCopy)
+			parsed, err := NewFirewallRuleProcessor("", tt.hostMask, false).parseRules(inputCopy)
+			assert.NoError(t, err)
 			sortFirewallRulesByPrefixLength(parsed)
 			sorted := make([]EbpfFirewallRules, len(parsed))
 			for i, rule := range parsed {

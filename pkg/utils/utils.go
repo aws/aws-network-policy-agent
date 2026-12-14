@@ -306,12 +306,7 @@ func ComputeTrieKey(n net.IPNet, isIPv6Enabled bool) []byte {
 
 // ComputeTrieKeyFromPrefix encodes a valid parsed prefix in the BPF key layout.
 func ComputeTrieKeyFromPrefix(prefix netip.Prefix, isIPv6Enabled bool) []byte {
-	if prefix.Addr().Is4() {
-		address := prefix.Addr().As4()
-		return computeTrieKey(prefix.Bits(), address[:], isIPv6Enabled)
-	}
-	address := prefix.Addr().As16()
-	return computeTrieKey(prefix.Bits(), address[:], isIPv6Enabled)
+	return computeTrieKey(prefix.Bits(), prefix.Addr().AsSlice(), isIPv6Enabled)
 }
 
 func computeTrieKey(prefixLen int, address []byte, isIPv6Enabled bool) []byte {

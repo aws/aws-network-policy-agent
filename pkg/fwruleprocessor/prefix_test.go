@@ -44,7 +44,10 @@ func TestParsedCIDRMatchesLegacyKey(t *testing.T) {
 		})
 	}
 	processor := NewFirewallRuleProcessor("192.168.1.1", "/32", false)
-	rules := processor.parseRules([]EbpfFirewallRules{{IPCidr: "10.0.0.7"}, {IPCidr: "::ffff:10.0.0.7/104"}})
+	rules, err := processor.parseRules([]EbpfFirewallRules{{IPCidr: "10.0.0.7"}, {IPCidr: "::ffff:10.0.0.7/104"}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if rules[0].prefix.String() != "10.0.0.7/32" || rules[1].prefix.String() != "10.0.0.0/8" {
 		t.Fatalf("bare-IP default or IPv4-mapped canonicalization changed: %+v", rules)
 	}
@@ -52,20 +55,32 @@ func TestParsedCIDRMatchesLegacyKey(t *testing.T) {
 
 func TestCompilationAcceptsLegacyPrefixLengths(t *testing.T) {
 	processor := NewFirewallRuleProcessor("192.168.1.1", "/032", false)
-	_, node, _ := net.ParseCIDR("192.168.1.1/32")
-	for name, compile := range map[string]func([]EbpfFirewallRules) (map[string][]byte, error){
-		"NetworkPolicy":        processor.ComputeMapEntriesFromEndpointRules,
-		"ClusterNetworkPolicy": processor.ComputeClusterPolicyMapEntriesFromEndpointRules,
+	standard := NewFirewallRuleProcessor("192.168.1.1", "/32", false)
+	for _, tc := range []struct {
+		name    string
+		compile func(*FirewallRuleProcessor, []EbpfFirewallRules) (map[string][]byte, error)
+		entries int
+	}{
+		{"NetworkPolicy", (*FirewallRuleProcessor).ComputeMapEntriesFromEndpointRules, 3},
+		{"ClusterNetworkPolicy", (*FirewallRuleProcessor).ComputeClusterPolicyMapEntriesFromEndpointRules, 2},
 	} {
-		t.Run(name, func(t *testing.T) {
-			got, err := compile([]EbpfFirewallRules{{
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.compile(processor, []EbpfFirewallRules{{
 				IPCidr: "10.1.2.3/024", Except: []v1alpha1.NetworkAddress{"10.1.2.128/025"},
+				Action: v1alpha1.ClusterNetworkPolicyRuleActionAccept,
 			}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := got[string(utils.ComputeTrieKey(*node, false))]; !ok {
-				t.Fatal("node allow entry missing")
+			want, err := tc.compile(standard, []EbpfFirewallRules{{
+				IPCidr: "10.1.2.3/24", Except: []v1alpha1.NetworkAddress{"10.1.2.128/25"},
+				Action: v1alpha1.ClusterNetworkPolicyRuleActionAccept,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != tc.entries || !maps.EqualFunc(got, want, bytes.Equal) {
+				t.Fatalf("padded prefixes produced %x, want %d entries matching %x", got, tc.entries, want)
 			}
 		})
 	}
@@ -110,16 +125,13 @@ func TestIPv6CompilationSkipsBareIPv4(t *testing.T) {
 	}
 }
 
-// TestClusterPolicyCompilationDropsUnparseableCIDRs checks that the CNP path
-// drops an unparseable rule without failing the compilation. The NP path's
-// drop behavior is covered by TestComputeMapEntries_ExceptFamilyHandling.
-func TestClusterPolicyCompilationDropsUnparseableCIDRs(t *testing.T) {
+func TestClusterPolicyCompilationDropsUnparseableAllowCIDRs(t *testing.T) {
 	processor := NewFirewallRuleProcessor("192.168.1.1", "/32", false)
 	_, node, _ := net.ParseCIDR("192.168.1.1/32")
 	nodeKey := string(utils.ComputeTrieKey(*node, false))
 	for _, cidr := range []string{"10.0.0.0/33", "fd00::/129", "invalid"} {
 		t.Run(cidr, func(t *testing.T) {
-			got, err := processor.ComputeClusterPolicyMapEntriesFromEndpointRules([]EbpfFirewallRules{{IPCidr: v1alpha1.NetworkAddress(cidr)}})
+			got, err := processor.ComputeClusterPolicyMapEntriesFromEndpointRules([]EbpfFirewallRules{{IPCidr: v1alpha1.NetworkAddress(cidr), Action: v1alpha1.ClusterNetworkPolicyRuleActionAccept}})
 			if err != nil {
 				t.Fatalf("unparseable CIDR must be dropped, not fail compilation: %v", err)
 			}
@@ -128,6 +140,35 @@ func TestClusterPolicyCompilationDropsUnparseableCIDRs(t *testing.T) {
 			}
 			if _, ok := got[nodeKey]; !ok {
 				t.Fatal("node allow entry missing")
+			}
+		})
+	}
+}
+
+func TestClusterPolicyCompilationRejectsMalformedDeny(t *testing.T) {
+	for _, tc := range []struct {
+		node, mask        string
+		ipv6              bool
+		peer, otherFamily v1alpha1.NetworkAddress
+	}{
+		{"192.0.2.1", "/32", false, "192.0.2.7", "2001:db8::7/128"},
+		{"2001:db8::1", "/128", true, "2001:db8::7", "192.0.2.7"},
+	} {
+		t.Run(tc.node, func(t *testing.T) {
+			f := NewFirewallRuleProcessor(tc.node, tc.mask, tc.ipv6)
+			valid := []EbpfFirewallRules{
+				{IPCidr: tc.peer, Action: v1alpha1.ClusterNetworkPolicyRuleActionAccept},
+				{IPCidr: tc.otherFamily, Action: v1alpha1.ClusterNetworkPolicyRuleActionDeny},
+			}
+			got, err := f.ComputeClusterPolicyMapEntriesFromEndpointRules(valid)
+			if err != nil || len(got) != 2 {
+				t.Fatalf("valid and other-family rules: got %d entries, err %v", len(got), err)
+			}
+			got, err = f.ComputeClusterPolicyMapEntriesFromEndpointRules(append(valid, EbpfFirewallRules{
+				IPCidr: "malformed", Action: v1alpha1.ClusterNetworkPolicyRuleActionDeny,
+			}))
+			if err == nil || got != nil {
+				t.Fatalf("malformed deny must reject the whole direction: got %v, err %v", got, err)
 			}
 		})
 	}
@@ -207,7 +248,7 @@ func TestCanonicalizeExceptMatchesLegacy(t *testing.T) {
 	inputs := []string{"", "not-a-cidr", "/24", "10.0.0.0/", "300.1.2.3/8", "10.1.2.3/024", "2001:db8::/064"}
 	for _, base := range bases {
 		inputs = append(inputs, base) // bare address
-		for mask := 0; mask <= 128; mask++ {
+		for mask := range 129 {
 			inputs = append(inputs, fmt.Sprintf("%s/%d", base, mask))
 		}
 	}

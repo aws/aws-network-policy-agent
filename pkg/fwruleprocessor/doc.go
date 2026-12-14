@@ -37,13 +37,9 @@
 // at every node visited. This yields all CIDRs whose prefix contains the IP,
 // ordered from shortest prefix (most general) to longest (most specific).
 //
-// The caller then looks up each returned key in the nonHostCIDRs map to collect
-// the associated L4 port info, skipping entries where the IP falls in an Except block.
-//
-// ## Lifecycle
-//
-// The trie is built once per compilation (in ComputeMapEntriesFromEndpointRules)
-// from the non-host CIDR rules, queried for rules to find overlapping port
-// permissions, and discarded after compilation completes.
-// It is never shared across goroutines.
+// NetworkPolicy compilation keeps one trie for non-host rules and indexes each
+// rule's exceptions separately. A contribution is excluded only when an exception
+// covers the entire target prefix. ClusterNetworkPolicy compilation uses the
+// most specific containing key to inherit previously processed rules.
+// All tries are local to one compilation.
 package fwruleprocessor

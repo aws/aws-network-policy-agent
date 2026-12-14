@@ -186,7 +186,7 @@ func checkAndDeriveL4InfoFromAnyMatchingCIDRs(firewallRule string,
 	_, ipToCheck, _ := net.ParseCIDR(firewallRule)
 	for cidr, cidrFirewallInfo := range cidrsMap {
 		_, cidrEntry, _ := net.ParseCIDR(cidr)
-		if cidrEntry.Contains(ipToCheck.IP) {
+		if prefixLen(cidrEntry) <= prefixLen(ipToCheck) && cidrEntry.Contains(ipToCheck.IP) {
 			foundInExcept := false
 			for _, except := range cidrFirewallInfo.Except {
 				_, exceptEntry, _ := net.ParseCIDR(string(except))
