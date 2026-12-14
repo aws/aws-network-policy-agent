@@ -267,7 +267,7 @@ func TestPolicyEndpointNameReuse_Envtest(t *testing.T) {
 		cfg, direct, scheme := startAPIServer(t)
 		var r *PolicyEndpointsReconciler
 		run := startAgent(t, cfg, scheme, setupPEController, func(c client.Client) reconcile.TypedReconciler[EndpointRequest] {
-			r = NewPolicyEndpointsReconciler(c, fixtureNodeIP, bpf, false)
+			r = NewPolicyEndpointsReconciler(c, fixtureNodeIP, bpf)
 			return r
 		}, before)
 		return run, direct, r
@@ -284,7 +284,7 @@ func TestPolicyEndpointNameReuse_Envtest(t *testing.T) {
 		assert.Empty(t, bpf.IngressByIdentifier[oldPod], "the old pod's rules must be cleared")
 		assert.Equal(t, ebpf.DEFAULT_ALLOW, bpf.PodStateByIdentifier[ebpf.PodStateKey{PodIdentifier: oldPod, MapKey: ebpf.POD_STATE_MAP_KEY}])
 		assert.Equal(t, []string{"192.168.90.2/32"}, cidrsOf(bpf.IngressByIdentifier[newPod]))
-		assert.Equal(t, ebpf.POLICIES_APPLIED, bpf.PodStateByIdentifier[ebpf.PodStateKey{PodIdentifier: newPod, MapKey: ebpf.POD_STATE_MAP_KEY}])
+		assert.Equal(t, ebpf.POLICIES_APPLIED, bpf.IngressPodStateByIdentifier[ebpf.PodStateKey{PodIdentifier: newPod, MapKey: ebpf.POD_STATE_MAP_KEY}])
 		got, _ := r.podIdentifierToPolicyEndpointMap.Load(newPod)
 		assert.Equal(t, refsOf(reuseBeta, x), got)
 		_, tracked := r.podIdentifierToPolicyEndpointMap.Load(oldPod)

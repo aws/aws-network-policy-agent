@@ -200,7 +200,7 @@ static __always_inline int evaluateNamespacePolicyByLookUp(struct keystruct trie
 	}
 
 	for (int i = 0; i < MAX_PORT_PROTOCOL; i++, trie_val++){
-		if (trie_val->protocol == RESERVED_IP_PROTOCOL) {
+		if (trie_val->protocol == RESERVED_IP_PROTOCOL || trie_val->protocol == 0) {
 			return ACTION_DENY;
 		}
 		
@@ -344,6 +344,7 @@ int handle_ingress(struct __sk_buff *skb)
 	struct conntrack_value *flow_val;
 	struct conntrack_key reverse_flow_key;
 	struct conntrack_value *reverse_flow_val;
+	bool is_tcp_syn = false;
 	void *data_end = (void *)(long)skb->data_end;
 	void *data = (void *)(long)skb->data;
 	__u8 dest_ip[4];
@@ -351,6 +352,23 @@ int handle_ingress(struct __sk_buff *skb)
 	__builtin_memset(&flow_key, 0, sizeof(flow_key));
 	__builtin_memset(&dest_ip, 0, sizeof(dest_ip));
 	__builtin_memset(&reverse_flow_key, 0, sizeof(reverse_flow_key));
+
+	/* Linearize the L2+L3+L4 headers so a packet whose headers sit in
+	 * non-linear skb frags reaches the policy evaluator: the verifier can
+	 * read only [skb->data, skb->data_end), which covers only the linear
+	 * region. The pre-check keeps already-linear packets on the direct
+	 * fast path, so the helper (and its clone-copy / allocation via
+	 * skb_ensure_writable) only runs when needed. Fail closed on helper
+	 * error, then re-derive data/data_end. */
+	__u32 need = sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct tcphdr);
+	if (need > skb->len)
+		need = skb->len;
+	if (data + need > data_end) {
+		if (bpf_skb_pull_data(skb, need) < 0)
+			return BPF_DROP;
+		data_end = (void *)(long)skb->data_end;
+		data = (void *)(long)skb->data;
+	}
 
 	struct ethhdr *ether = data;
 	if (data + sizeof(*ether) > data_end) {
@@ -371,28 +389,51 @@ int handle_ingress(struct __sk_buff *skb)
 			return BPF_OK;
 		}
 
-		switch (ip->protocol) {
-			case IPPROTO_TCP:
-				if (data + sizeof(*ip) + sizeof(*l4_tcp_hdr) > data_end) {
-					return BPF_OK;
+		// IP options move the transport header, so it is read from where ihl puts it.
+		// An ihl below 5 is malformed and leaves the ports at 0.
+		if (ip->ihl != 5) {
+			if (ip->ihl > 5) {
+				__u32 l4_off = ETH_HLEN + ip->ihl * 4;
+				if (ip->protocol == IPPROTO_TCP) {
+					struct tcphdr th;
+					if (bpf_skb_load_bytes(skb, l4_off, &th, sizeof(th)) == 0) {
+						l4_src_port = bpf_ntohs(th.source);
+						l4_dst_port = bpf_ntohs(th.dest);
+						is_tcp_syn = th.syn && !th.ack;
+					}
+				} else if (ip->protocol == IPPROTO_UDP || ip->protocol == IPPROTO_SCTP) {
+					__be16 ports[2];
+					if (bpf_skb_load_bytes(skb, l4_off, ports, sizeof(ports)) == 0) {
+						l4_src_port = bpf_ntohs(ports[0]);
+						l4_dst_port = bpf_ntohs(ports[1]);
+					}
 				}
-				l4_src_port = (((((unsigned short)(l4_tcp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_tcp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->dest) & 0xFF00) >> 8));
-				break;
-			case IPPROTO_UDP:
-				if (data + sizeof(*ip) + sizeof(*l4_udp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_udp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_udp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->dest) & 0xFF00) >> 8));
-				break;
-			case IPPROTO_SCTP:
-				if (data + sizeof(*ip) + sizeof(*l4_sctp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_sctp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_sctp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->dest) & 0xFF00) >> 8));
-				break;
+			}
+		} else {
+			switch (ip->protocol) {
+				case IPPROTO_TCP:
+					if (data + sizeof(*ip) + sizeof(*l4_tcp_hdr) > data_end) {
+						return BPF_OK;
+					}
+					l4_src_port = (((((unsigned short)(l4_tcp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->source) & 0xFF00) >> 8));
+					l4_dst_port = (((((unsigned short)(l4_tcp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->dest) & 0xFF00) >> 8));
+					is_tcp_syn = l4_tcp_hdr->syn && !l4_tcp_hdr->ack;
+					break;
+				case IPPROTO_UDP:
+					if (data + sizeof(*ip) + sizeof(*l4_udp_hdr) > data_end) {
+						return BPF_OK;
+					}
+					l4_src_port = (((((unsigned short)(l4_udp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->source) & 0xFF00) >> 8));
+					l4_dst_port = (((((unsigned short)(l4_udp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->dest) & 0xFF00) >> 8));
+					break;
+				case IPPROTO_SCTP:
+					if (data + sizeof(*ip) + sizeof(*l4_sctp_hdr) > data_end) {
+						return BPF_OK;
+					}
+					l4_src_port = (((((unsigned short)(l4_sctp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->source) & 0xFF00) >> 8));
+					l4_dst_port = (((((unsigned short)(l4_sctp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->dest) & 0xFF00) >> 8));
+					break;
+			}
 		}
 
 		trie_key.prefix_len = 32;
@@ -489,7 +530,9 @@ int handle_ingress(struct __sk_buff *skb)
 		//Check if it's a response packet
 		reverse_flow_val = bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key);
 
-		if (reverse_flow_val != NULL) {
+		// A SYN without ACK opens a connection, so it is evaluated even when its
+		// reversed tuple is an allowed flow: the key has no direction or TCP state.
+		if (reverse_flow_val != NULL && !is_tcp_syn) {
 			// Stored in place through the map value pointer, as above.
 			reverse_flow_val->last_seen = bpf_ktime_get_ns();
 			return BPF_OK;
@@ -499,7 +542,8 @@ int handle_ingress(struct __sk_buff *skb)
 		int verdict = evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state);
 #ifdef NPA_CT_SHORTEN_ON_DENY
 		// A denied SYN leaves a kernel conntrack entry that is never answered.
-		if (verdict == BPF_DROP) {
+		// Skipped when the SYN hit a reverse flow: the kernel entry is the live connection's.
+		if (verdict == BPF_DROP && !bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key)) {
 			shorten_denied_syn_v4(skb);
 		}
 #endif

@@ -507,7 +507,6 @@ The only shared header is `pkg/ebpf/c/ct_deny.h`, included by both ingress progr
 | Event decode and log text | `pkg/ebpf/events/events.go:220-277` | same | Both formats. The two Flow Info formats already differ in punctuation (`events.go:241` vs `270`); keep a change from widening that |
 | CLI | `pkg/clihelper/show.go:155-314`, `cmd/cli/` | `show.go:317-442`, `cmd/cliv6/` | v6 is a subset today |
 | Rule processing | `pkg/fwruleprocessor/fw_rule_processor.go`, `cidr_trie.go:12-42` | same | `hostMask`, `shouldSkipRule`, v4-mapped v6 |
-| Catch-all entry | `controllers/policyendpoints_controller.go:803-815` (`0.0.0.0/0`) | `::/0` | Only the PE reconciler takes `enableIPv6` |
 | Conversion helpers | `pkg/utils/utils.go:516-532` | `utils.go:534-542`, `585-603`, `628-640` | `ConvTrieV6ToByte` hard-codes `*[20]byte` |
 | Build and image | `Makefile:124-125`, `147-174`, `Dockerfile:53-62` | same | Both CLIs, all eight `.o` files (six tc, two events) |
 | Integration tests | `--ip-family` (`test/framework/options.go:36`) | `curl -6` in `ValidateConnection` (`test/framework/resources/k8s/pod/resource.go:245`) | Per-family targets and host masks |
