@@ -629,11 +629,12 @@ func TestRecoverBPFState(t *testing.T) {
 			updateEventsProbe:    false,
 			currentGlobalMaps:    OnlyConntrackMap,
 			currentProgramAndMap: ProgramAndMap,
+			// Both events maps will be recreated: pods are not recovered, they are reloaded.
 			want: want{
 				isPolicyEventsMapPresent: false,
-				isConntrackMapPresent:    true,
+				isConntrackMapPresent:    false,
 				eventsMapFD:              0,
-				bpfContextCount:          1,
+				bpfContextCount:          0,
 			},
 			wantErr: nil,
 		},
@@ -645,10 +646,10 @@ func TestRecoverBPFState(t *testing.T) {
 			currentGlobalMaps:    OnlyEventsMap,
 			currentProgramAndMap: ProgramAndMap,
 			want: want{
-				isPolicyEventsMapPresent: true,
+				isPolicyEventsMapPresent: false,
 				isConntrackMapPresent:    false,
-				eventsMapFD:              3,
-				bpfContextCount:          1,
+				eventsMapFD:              0,
+				bpfContextCount:          0,
 			},
 			wantErr: nil,
 		},
@@ -706,6 +707,7 @@ func TestRecoverBPFState(t *testing.T) {
 				return tt.currentProgramAndMap, nil
 			},
 		).AnyTimes()
+		expectProbeCleanup(mockBpfClient, mockTCClient)
 
 		t.Run(tt.name, func(t *testing.T) {
 			policyEndpointeBPFContext := new(sync.Map)
@@ -2263,6 +2265,95 @@ func TestBpfClient_ReAttachEbpfProbes_ReplacesFilter(t *testing.T) {
 	}
 }
 
+// A pod whose programs the SDK skipped is reattached from ipam.json at startup;
+// other pods and pods not in ipam.json are left alone.
+func TestBpfClient_ReAttachEbpfProbes_ReattachesSkippedPods(t *testing.T) {
+	origGetHostVethName := utils.GetHostVethName
+	defer func() { utils.GetHostVethName = origGetHostVethName }()
+	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "mockedveth0", nil }
+
+	skippedID := utils.GetPodIdentifier("app-b-1", "ns")
+	otherPod := ipamPod{pod: types.NamespacedName{Name: "other-x-1", Namespace: "ns"}}
+	skippedPod := ipamPod{pod: types.NamespacedName{Name: "app-b-1", Namespace: "ns"}}
+	skippedErr := func() error {
+		return &goelf.PartialRecoveryError{SkippedProgs: []string{
+			utils.GetBPFPinPathFromPodIdentifier(skippedID, "ingress"),
+			utils.GetBPFPinPathFromPodIdentifier(skippedID, "egress"),
+			utils.GetBPFPinPathFromPodIdentifier(utils.GetPodIdentifier("gone-z-1", "ns"), "ingress"),
+		}}
+	}
+
+	t.Run("skipped pod is reattached", func(t *testing.T) {
+		client, _ := newRaceTestBpfClient(t)
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		loaded := func(direction string, progFD int) map[string]goelf.BpfData {
+			return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(skippedID, direction): {
+				Program: goebpfprogs.BpfProgram{ProgFD: progFD},
+				Maps:    map[string]goebpfmaps.BpfMap{"m": {MapID: uint32(progFD)}},
+			}}
+		}
+		mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+		gomock.InOrder(
+			mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), skippedID).Return(loaded("ingress", 7), nil, nil),
+			mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), skippedID).Return(loaded("egress", 9), nil, nil),
+		)
+		mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+		mockTCClient.EXPECT().TCEgressReplace("mockedveth0", 7, gomock.Any()).Return(nil).Times(1)
+		mockTCClient.EXPECT().TCIngressReplace("mockedveth0", 9, gomock.Any()).Return(nil).Times(1)
+		client.bpfSDKClient = mockSDKClient
+		client.bpfTCClient = mockTCClient
+		client.ipamPods = []ipamPod{otherPod, skippedPod}
+		client.recordSkippedPrograms(skippedErr())
+
+		assert.NoError(t, client.ReAttachEbpfProbes())
+		assert.True(t, client.HasBPFContext(skippedID))
+	})
+
+	t.Run("nothing skipped attaches nothing", func(t *testing.T) {
+		client, _ := newRaceTestBpfClient(t)
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		client.bpfSDKClient = mock_bpfclient.NewMockBpfSDKClient(ctrl)
+		client.bpfTCClient = mock_tc.NewMockBpfTc(ctrl)
+		client.ipamPods = []ipamPod{otherPod, skippedPod}
+
+		assert.NoError(t, client.ReAttachEbpfProbes())
+	})
+
+	t.Run("skipped identifier missing from ipam.json is left to the reconciler", func(t *testing.T) {
+		client, _ := newRaceTestBpfClient(t)
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		client.bpfSDKClient = mock_bpfclient.NewMockBpfSDKClient(ctrl)
+		client.bpfTCClient = mock_tc.NewMockBpfTc(ctrl)
+		client.ipamPods = []ipamPod{otherPod}
+		client.recordSkippedPrograms(skippedErr())
+
+		assert.NoError(t, client.ReAttachEbpfProbes())
+	})
+}
+
+func TestRecordSkippedPrograms(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	client.recordSkippedPrograms(errors.New("plain"))
+	client.recordSkippedPrograms(nil)
+	assert.Empty(t, client.skippedPodIdentifiers)
+
+	id := utils.GetPodIdentifier("app-b-1", "ns")
+	client.recordSkippedPrograms(fmt.Errorf("wrapped: %w", &goelf.PartialRecoveryError{
+		SkippedProgs: []string{utils.GetBPFPinPathFromPodIdentifier(id, "ingress")},
+	}))
+	assert.Contains(t, client.skippedPodIdentifiers, id)
+}
+
+// expectProbeCleanup allows the cleanup recoverBPFState runs when it reloads probes.
+func expectProbeCleanup(sdk *mock_bpfclient.MockBpfSDKClient, tc *mock_tc.MockBpfTc) {
+	sdk.EXPECT().GetAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{}, nil).AnyTimes()
+	tc.EXPECT().GetAllAttachedProgIds().Return(map[string]int{}, map[string]int{}, nil).AnyTimes()
+	tc.EXPECT().CleanupQdiscs(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+}
+
 // recoverBPFState reuses the global maps the ct-deny probe recovered instead
 // of recovering them again, so the FDs in the SDK's map cache stay the ones
 // the agent uses.
@@ -2305,6 +2396,7 @@ func TestRecoverBPFState_StoresSharedTCMaps(t *testing.T) {
 		TCP_RESET_PENDING_MAP_PIN_PATH: {MapFD: 61},
 	}, nil)
 	mockBpfClient.EXPECT().RecoverAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{}, nil).AnyTimes()
+	expectProbeCleanup(mockBpfClient, mockTCClient)
 
 	c := NewMockBpfClient()
 	globalMaps := new(sync.Map)
@@ -2315,6 +2407,137 @@ func TestRecoverBPFState_StoresSharedTCMaps(t *testing.T) {
 		require.True(t, ok, pinPath)
 		assert.Equal(t, fd, stored.(goebpfmaps.BpfMap).MapFD, pinPath)
 	}
+}
+
+// Only one of the events binary's maps is present: both will be recreated, so
+// recovered pod programs would point at stale maps. Pod recovery is skipped, the
+// recovered conntrack FD is closed, and the old programs are cleaned up for
+// reattach as for an events binary change.
+func TestRecoverBPFState_IncompleteEventsMapsReloadsAllProbes(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	closed := recordClosedFDs(t)
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockBpfClient.EXPECT().RecoverGlobalMaps().Return(map[string]goebpfmaps.BpfMap{
+		CONNTRACK_MAP_PIN_PATH: {MapFD: 70},
+	}, nil).Times(1)
+	mockBpfClient.EXPECT().RecoverAllBpfProgramsAndMaps().Times(0)
+	mockBpfClient.EXPECT().GetAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{}, nil).Times(1)
+	mockTCClient.EXPECT().GetAllAttachedProgIds().Return(map[string]int{}, map[string]int{}, nil).Times(1)
+	mockTCClient.EXPECT().CleanupQdiscs(true, true).Return(nil).Times(1)
+
+	globalMaps := new(sync.Map)
+	conntrack, events, eventsFD, _, _, err := NewMockBpfClient().recoverBPFState(
+		mockTCClient, mockBpfClient, new(sync.Map), globalMaps, false, false, false)
+	require.NoError(t, err)
+	assert.False(t, conntrack)
+	assert.False(t, events)
+	assert.Zero(t, eventsFD)
+	assert.Equal(t, 0, sizeOfSyncMap(globalMaps))
+	assert.Contains(t, *closed, 70)
+}
+
+// A partial GetAllBpfProgramsAndMaps result is usable: the cleanup and the reattach
+// collection still run for the pins that were read.
+func TestRecoverBPFState_PartialGetAllStillCleansUp(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockBpfClient.EXPECT().RecoverGlobalMaps().Return(map[string]goebpfmaps.BpfMap{
+		CONNTRACK_MAP_PIN_PATH:     {MapFD: 70},
+		POLICY_EVENTS_MAP_PIN_PATH: {MapFD: 71},
+	}, nil).Times(1)
+	ingressPin := "/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996-default_handle_ingress"
+	mockBpfClient.EXPECT().GetAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{
+		ingressPin: {Program: goebpfprogs.BpfProgram{ProgID: 5, ProgFD: 1}},
+	}, fmt.Errorf("%w: 1 error(s): bad pin", goelf.ErrPartialRecovery)).Times(1)
+	mockTCClient.EXPECT().GetAllAttachedProgIds().Return(map[string]int{"veth1": 5}, map[string]int{}, nil).Times(1)
+	mockTCClient.EXPECT().CleanupQdiscs(true, false).Return(nil).Times(1)
+
+	_, _, _, ingress, _, err := NewMockBpfClient().recoverBPFState(
+		mockTCClient, mockBpfClient, new(sync.Map), new(sync.Map), true, false, false)
+	require.NoError(t, err)
+	assert.Equal(t, ingressPin, ingress["veth1"])
+}
+
+// A plain GetAllBpfProgramsAndMaps error is still returned and skips the cleanup.
+func TestRecoverBPFState_GetAllHardErrorIsReturned(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockBpfClient.EXPECT().RecoverGlobalMaps().Return(map[string]goebpfmaps.BpfMap{
+		CONNTRACK_MAP_PIN_PATH:     {MapFD: 70},
+		POLICY_EVENTS_MAP_PIN_PATH: {MapFD: 71},
+	}, nil).Times(1)
+	mockBpfClient.EXPECT().GetAllBpfProgramsAndMaps().Return(nil, errors.New("bpffs not mounted")).Times(1)
+	mockTCClient.EXPECT().CleanupQdiscs(gomock.Any(), gomock.Any()).Times(0)
+
+	_, _, _, _, _, err := NewMockBpfClient().recoverBPFState(
+		mockTCClient, mockBpfClient, new(sync.Map), new(sync.Map), true, false, false)
+	assert.ErrorContains(t, err, "bpffs not mounted")
+}
+
+// RecoverAllBpfProgramsAndMaps returning ErrPartialRecovery keeps the recovered pods.
+func TestRecoverBPFState_PartialRecoverAllKeepsRecoveredPods(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockBpfClient.EXPECT().RecoverGlobalMaps().Return(map[string]goebpfmaps.BpfMap{
+		CONNTRACK_MAP_PIN_PATH:     {MapFD: 70},
+		POLICY_EVENTS_MAP_PIN_PATH: {MapFD: 71},
+	}, nil).Times(1)
+	mockBpfClient.EXPECT().RecoverAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{
+		"/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996-default_handle_ingress": {
+			Program: goebpfprogs.BpfProgram{ProgFD: 1},
+			Maps:    map[string]goebpfmaps.BpfMap{},
+		},
+	}, fmt.Errorf("%w: 1 error(s): bad pin", goelf.ErrPartialRecovery)).Times(1)
+
+	ctx := new(sync.Map)
+	_, _, _, _, _, err := NewMockBpfClient().recoverBPFState(
+		mockTCClient, mockBpfClient, ctx, new(sync.Map), false, false, false)
+	require.NoError(t, err)
+	assert.Equal(t, 1, sizeOfSyncMap(ctx))
+}
+
+// A plain error from RecoverGlobalMaps (BPF FS unusable) is returned, nothing is
+// reported present and per-pod recovery is skipped.
+func TestRecoverBPFState_HardGlobalRecoveryErrorIsReturned(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockBpfClient.EXPECT().RecoverGlobalMaps().Return(nil, errors.New("BPF FS is not mounted")).Times(1)
+	mockBpfClient.EXPECT().RecoverAllBpfProgramsAndMaps().Times(0)
+
+	globalMaps := new(sync.Map)
+	conntrack, events, _, _, _, err := NewMockBpfClient().recoverBPFState(
+		mockTCClient, mockBpfClient, new(sync.Map), globalMaps, false, false, false)
+	assert.ErrorContains(t, err, "BPF FS is not mounted")
+	assert.False(t, conntrack)
+	assert.False(t, events)
+	assert.Equal(t, 0, sizeOfSyncMap(globalMaps))
+}
+
+// A plain RecoverAllBpfProgramsAndMaps error is returned too; a partial one is not.
+func TestRecoverBPFState_HardRecoverAllErrorIsReturned(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockBpfClient.EXPECT().RecoverGlobalMaps().Return(map[string]goebpfmaps.BpfMap{
+		CONNTRACK_MAP_PIN_PATH:     {MapFD: 70},
+		POLICY_EVENTS_MAP_PIN_PATH: {MapFD: 71},
+	}, nil).Times(1)
+	mockBpfClient.EXPECT().RecoverAllBpfProgramsAndMaps().Return(nil, errors.New("BPF FS is not mounted")).Times(1)
+
+	_, _, _, _, _, err := NewMockBpfClient().recoverBPFState(
+		mockTCClient, mockBpfClient, new(sync.Map), new(sync.Map), false, false, false)
+	assert.ErrorContains(t, err, "BPF FS is not mounted")
 }
 
 // The probe that runs after the events binary created the global maps.
@@ -2935,6 +3158,7 @@ func TestRecoverBPFStatePolicyEventMaps(t *testing.T) {
 		POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH: dropMap,
 	}, nil).AnyTimes()
 	mockBpfClient.EXPECT().RecoverAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{}, nil).AnyTimes()
+	expectProbeCleanup(mockBpfClient, mockTCClient)
 
 	client := NewMockBpfClient()
 	_, _, _, _, _, err := client.recoverBPFState(mockTCClient, mockBpfClient, new(sync.Map), client.globalMaps, false, false, false)
