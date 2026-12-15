@@ -143,7 +143,14 @@ type loadedFamily struct {
 // RST: a pod whose own egress denies everything must still get it out.
 func loadFamily(t *testing.T, dir string, fam family, ingressBinary string) loadedFamily {
 	t.Helper()
-	sdk := goelf.New(goelf.Config{NamespacedMaps: utils.NamespacedBPFMaps})
+	sdk, err := goelf.New(goelf.Config{
+		NamespacedMaps:  utils.NamespacedBPFMaps,
+		GlobalMaps:      utils.GlobalBPFMaps,
+		GlobalPinPrefix: utils.GLOBAL_PIN_PREFIX,
+	})
+	if err != nil {
+		t.Fatalf("goelf.New: %v", err)
+	}
 	var fds []int
 	t.Cleanup(func() {
 		for _, fd := range fds {

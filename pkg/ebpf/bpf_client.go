@@ -236,7 +236,15 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 	isConntrackMapPresent, isPolicyEventsMapPresent := false, false
 	var err error
 
-	ebpfClient.bpfSDKClient = goelf.New(goelf.Config{NamespacedMaps: utils.NamespacedBPFMaps})
+	ebpfClient.bpfSDKClient, err = goelf.New(goelf.Config{
+		NamespacedMaps:  utils.NamespacedBPFMaps,
+		GlobalMaps:      utils.GlobalBPFMaps,
+		GlobalPinPrefix: utils.GLOBAL_PIN_PREFIX,
+	})
+	if err != nil {
+		log().Errorf("Failed to create the eBPF SDK client: %v", err)
+		return nil, err
+	}
 	ebpfClient.bpfTCClient = tc.New([]string{POD_VETH_PREFIX, BRANCH_ENI_VETH_PREFIX})
 
 	ebpfClient.fwRuleProcessor = fwrp.NewFirewallRuleProcessor(nodeIP, hostMask, enableIPv6)
@@ -297,9 +305,9 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 	isConntrackMapPresent, isPolicyEventsMapPresent, eventBufferFD, interfaceNametoIngressPinPath, interfaceNametoEgressPinPath, err = ebpfClient.recoverBPFState(ebpfClient.bpfTCClient, ebpfClient.bpfSDKClient, ebpfClient.policyEndpointeBPFContext,
 		ebpfClient.globalMaps, ingressUpdateRequired, egressUpdateRequired, eventsUpdateRequired)
 	if err != nil {
-		//Log the error and move on
-		log().Errorf("Failed to recover the BPF state error: %v", err)
+		log().Errorf("Failed to recover the BPF state, exiting..error: %v", err)
 		sdkAPIErr.WithLabelValues("RecoverBPFState").Inc()
+		return nil, err
 	}
 	log().Info("Successfully recovered BPF state")
 	ebpfClient.interfaceNametoIngressPinPath = interfaceNametoIngressPinPath
@@ -426,11 +434,11 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 		go wait.Forever(ebpfClient.conntrackClient.CleanupConntrackMap, halfDuration)
 	}
 
-	// Load ipam.json data only when multi-NIC is enabled for interface counts
-	if ebpfClient.isMultiNICEnabled {
-		err = ebpfClient.loadIPAMDataFromFile(IPAM_JSON_PATH)
-		if err != nil {
-			log().Errorf("Failed to load IPAM data: %v", err)
+	// ipam.json gives the interface counts when multi-NIC is enabled, and the pods
+	// to reattach when their programs could not be recovered.
+	if err = ebpfClient.loadIPAMDataFromFile(IPAM_JSON_PATH); err != nil {
+		log().Errorf("Failed to load IPAM data: %v", err)
+		if ebpfClient.isMultiNICEnabled {
 			return nil, err
 		}
 	}
@@ -492,6 +500,11 @@ type bpfClient struct {
 	// maps pod namespaced name to interface count
 	// This is loaded once at startup and will not be up to date on new pod info
 	podNameToInterfaceCount *sync.Map
+	// pods listed in ipam.json at startup, used to reattach pods whose programs
+	// could not be recovered
+	ipamPods []ipamPod
+	// identifiers of pods whose programs the SDK could not recover this start
+	skippedPodIdentifiers map[string]struct{}
 	// FirewallRuleProcessor is used to convert firewall rules into ebpf Map content
 	fwRuleProcessor *fwrp.FirewallRuleProcessor
 	// This is in-memory map backed by ingressBpfMap (key: podIdentifier, value: InMemoryBpfMap pointer)
@@ -594,6 +607,50 @@ func tcSharedMapsPinned() bool {
 	return true
 }
 
+// recordSkippedPrograms remembers the pods whose programs the SDK could not
+// recover, so ReAttachEbpfProbes can reattach them.
+func (l *bpfClient) recordSkippedPrograms(err error) {
+	var partial *goelf.PartialRecoveryError
+	if !errors.As(err, &partial) {
+		return
+	}
+	if l.skippedPodIdentifiers == nil {
+		l.skippedPodIdentifiers = map[string]struct{}{}
+	}
+	for _, pinPath := range partial.SkippedProgs {
+		podIdentifier, direction := utils.GetPodIdentifierFromBPFPinPath(pinPath)
+		log().Errorf("Program not recovered: pod %s direction %s pin %s", podIdentifier, direction, pinPath)
+		l.skippedPodIdentifiers[podIdentifier] = struct{}{}
+	}
+}
+
+// reattachSkippedPods attaches fresh programs to the pods ipam.json lists whose
+// programs were not recovered. A skipped identifier with no ipam.json pod is left
+// to the reconciler.
+func (l *bpfClient) reattachSkippedPods(state, cpState int) {
+	for _, entry := range l.ipamPods {
+		podIdentifier := utils.GetPodIdentifier(entry.pod.Name, entry.pod.Namespace)
+		if _, skipped := l.skippedPodIdentifiers[podIdentifier]; !skipped {
+			continue
+		}
+		interfaces := 0
+		if l.isMultiNICEnabled {
+			interfaces = entry.interfaces
+		}
+		log().Infof("Reattaching pod %s with unrecovered programs, identifier %s", entry.pod, podIdentifier)
+		if _, err := l.AttacheBPFProbes(entry.pod, podIdentifier, interfaces, false); err != nil {
+			log().Errorf("Failed to reattach pod %s with unrecovered programs: %v", entry.pod, err)
+			sdkAPIErr.WithLabelValues("reattachSkippedPod").Inc()
+			continue
+		}
+		for _, key := range []struct{ name, state int }{{POD_STATE_MAP_KEY, state}, {CLUSTER_POLICY_POD_STATE_MAP_KEY, cpState}} {
+			if err := l.UpdatePodStateEbpfMaps(podIdentifier, key.name, key.state, true, true); err != nil {
+				log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
+			}
+		}
+	}
+}
+
 func (l *bpfClient) recoverBPFState(bpfTCClient tc.BpfTc, eBPFSDKClient goelf.BpfSDKClient, policyEndpointeBPFContext *sync.Map, globalMaps *sync.Map, updateIngressProbe,
 	updateEgressProbe, updateEventsProbe bool) (bool, bool, int, map[string]string, map[string]string, error) {
 	isConntrackMapPresent, isPolicyEventsMapPresent := false, false
@@ -621,9 +678,11 @@ func (l *bpfClient) recoverBPFState(bpfTCClient tc.BpfTc, eBPFSDKClient goelf.Bp
 			recoveredGlobalMaps, err = eBPFSDKClient.RecoverGlobalMaps()
 		}
 		if err != nil {
+			// The SDK errors only when the BPF filesystem is missing or unreadable;
+			// nothing can be pinned or recovered, so fail the start.
 			log().Errorf("failed to recover global maps %v", err)
 			sdkAPIErr.WithLabelValues("RecoverGlobalMaps").Inc()
-			return isConntrackMapPresent, isPolicyEventsMapPresent, eventsMapFD, interfaceNametoIngressPinPath, interfaceNametoEgressPinPath, nil
+			return isConntrackMapPresent, isPolicyEventsMapPresent, eventsMapFD, interfaceNametoIngressPinPath, interfaceNametoEgressPinPath, err
 		}
 		log().Infof("Total no of  global maps recovered count: %d", len(recoveredGlobalMaps))
 		for globalMapName, globalMap := range recoveredGlobalMaps {
@@ -651,14 +710,38 @@ func (l *bpfClient) recoverBPFState(bpfTCClient tc.BpfTc, eBPFSDKClient goelf.Bp
 		}
 	}
 
+	// Pod programs reference both events-binary maps. If either is missing the
+	// binary is reloaded and both are recreated, so treat it like an events
+	// binary change: drop the recovered FDs, skip pod recovery, and fall through
+	// to the cleanup below, which detaches the old programs for reattach.
+	if !updateEventsProbe && !(isConntrackMapPresent && isPolicyEventsMapPresent) {
+		if isConntrackMapPresent != isPolicyEventsMapPresent {
+			log().Errorf("events binary maps incomplete (conntrack present: %v, policy events present: %v), reloading all probes", isConntrackMapPresent, isPolicyEventsMapPresent)
+			sdkAPIErr.WithLabelValues("RecoverGlobalMapsIncomplete").Inc()
+		}
+		if recovered, ok := globalMaps.LoadAndDelete(CONNTRACK_MAP_PIN_PATH); ok {
+			closeFD(int(recovered.(goebpfmaps.BpfMap).MapFD))
+		}
+		if eventsMapFD > 0 {
+			closeFD(eventsMapFD)
+		}
+		isConntrackMapPresent, isPolicyEventsMapPresent, eventsMapFD = false, false, 0
+		updateIngressProbe, updateEgressProbe, updateEventsProbe = true, true, true
+	}
+
 	// If no updates required to probes, Recover BPF Programs and Maps from BPF_FS. We only aim to recover programs and maps
 	// created by aws-network-policy-agent (Located under /sys/fs/bpf/globals/aws)
 	if !updateIngressProbe || !updateEgressProbe {
 		bpfState, err := eBPFSDKClient.RecoverAllBpfProgramsAndMaps()
 		if err != nil {
-			//Log it and move on. We will overwrite and recreate the maps/programs
 			log().Errorf("BPF State Recovery failed error: %v", err)
 			sdkAPIErr.WithLabelValues("RecoverAllBpfProgramAndMaps").Inc()
+			if !errors.Is(err, goelf.ErrPartialRecovery) {
+				// Same as RecoverGlobalMaps: the BPF filesystem is unusable.
+				return isConntrackMapPresent, isPolicyEventsMapPresent, eventsMapFD, interfaceNametoIngressPinPath, interfaceNametoEgressPinPath, err
+			}
+			// Partial: continue with the pods that were recovered; the skipped ones are reattached.
+			l.recordSkippedPrograms(err)
 		}
 
 		log().Infof("Number of probes/maps recovered - count: %d", len(bpfState))
@@ -747,7 +830,13 @@ func (l *bpfClient) recoverBPFState(bpfTCClient tc.BpfTc, eBPFSDKClient goelf.Bp
 	if updateIngressProbe || updateEgressProbe {
 		// Get all loaded programs and maps
 		bpfState, err := eBPFSDKClient.GetAllBpfProgramsAndMaps()
-		if err != nil {
+		if errors.Is(err, goelf.ErrPartialRecovery) {
+			// Pins the SDK skipped are missing from bpfState; continue so the
+			// others are still cleaned up and reattached.
+			log().Errorf("GetAllBpfProgramsAndMaps partially failed, continuing with %d entries: %v", len(bpfState), err)
+			sdkAPIErr.WithLabelValues("GetAllBpfProgramsAndMapsPartial").Inc()
+			l.recordSkippedPrograms(err)
+		} else if err != nil {
 			log().Errorf("GetAllBpfProgramsAndMaps failed %v", err)
 			sdkAPIErr.WithLabelValues("GetAllBpfProgramsAndMaps").Inc()
 			return isConntrackMapPresent, isPolicyEventsMapPresent, eventsMapFD, interfaceNametoIngressPinPath, interfaceNametoEgressPinPath, err
@@ -849,11 +938,19 @@ func (l *bpfClient) ReAttachEbpfProbes() error {
 			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
 		}
 	}
+
+	l.reattachSkippedPods(state, cpState)
 	return nil
 }
 
 func (l *bpfClient) GetNetworkPolicyMode() string {
 	return l.networkPolicyMode
+}
+
+// ipamPod is a pod recorded in ipam.json.
+type ipamPod struct {
+	pod        types.NamespacedName
+	interfaces int
 }
 
 // loadIPAMDataFromFile reads IPAM JSON file from specified path and caches pod to interface count mapping
@@ -869,6 +966,8 @@ func (l *bpfClient) loadIPAMDataFromFile(filePath string) error {
 	}
 
 	// Store interface count per pod from IPAM data
+	l.ipamPods = nil
+	seenPods := map[string]bool{}
 	for _, entry := range checkpointData.Allocations {
 		// Skip entries with missing pod information
 		if entry.Metadata.K8SPodName == "" || entry.Metadata.K8SPodNamespace == "" {
@@ -876,6 +975,13 @@ func (l *bpfClient) loadIPAMDataFromFile(filePath string) error {
 		}
 
 		podNamespacedName := utils.GetPodNamespacedName(entry.Metadata.K8SPodName, entry.Metadata.K8SPodNamespace)
+		if !seenPods[podNamespacedName] {
+			seenPods[podNamespacedName] = true
+			l.ipamPods = append(l.ipamPods, ipamPod{
+				pod:        types.NamespacedName{Name: entry.Metadata.K8SPodName, Namespace: entry.Metadata.K8SPodNamespace},
+				interfaces: entry.Metadata.InterfacesCount,
+			})
+		}
 		if entry.Metadata.InterfacesCount > 0 {
 			l.podNameToInterfaceCount.Store(podNamespacedName, entry.Metadata.InterfacesCount)
 			log().Debugf("Cached interface count for pod %s: %d", podNamespacedName, entry.Metadata.InterfacesCount)
@@ -1229,7 +1335,7 @@ func ingressBinaries(enableIPv6 bool) (string, string) {
 
 // globalMapsPinPrefix is the pin prefix of node-wide maps. The SDK treats a
 // map as node-wide by its name, and pins it as <prefix>_<name>.
-const globalMapsPinPrefix = "global"
+const globalMapsPinPrefix = utils.GLOBAL_PIN_PREFIX
 
 // ctDenyProbePinPrefix is the pin prefix the ct-deny probe loads under. It
 // can't match a pod's pins, including the "name-namespace" ones of agents
@@ -1275,8 +1381,8 @@ func (l *bpfClient) chooseIngressBinary(enableIPv6, eventsChanged bool) (binary 
 	// An agent before the shared maps existed leaves only the events
 	// binary's maps; the probe would fail to relocate against the missing
 	// ones and wrongly fall back to the regular binary.
-	if !hasTCSharedMaps(globalMaps) {
-		log().Infof("Shared TC maps not present yet, probing %s after they are created", ctDenyBinary)
+	if !hasTCSharedMaps(globalMaps) || !hasEventsMaps(globalMaps) {
+		log().Infof("Global maps incomplete, probing %s after they are created", ctDenyBinary)
 		return ctDenyBinary, true
 	}
 	if !l.ctDenyBinaryLoads(ctDenyBinary) {
@@ -1327,6 +1433,13 @@ func removeCtDenyProbePins() {
 			}
 		}
 	}
+}
+
+// The events binary's maps; with either missing both are recreated.
+func hasEventsMaps(globalMaps map[string]goebpfmaps.BpfMap) bool {
+	_, conntrack := globalMaps[CONNTRACK_MAP_PIN_PATH]
+	_, events := globalMaps[POLICY_EVENTS_MAP_PIN_PATH]
+	return conntrack && events
 }
 
 // The ingress and egress binaries reference the shared maps, so with any of
