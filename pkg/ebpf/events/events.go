@@ -36,6 +36,7 @@ var (
 	logStreamName   = ""
 	logGroupName    = ""
 	sequenceToken   = ""
+	logStreamReady  = false
 	EKS_CW_PATH     = "/aws/eks/"
 	NON_EKS_CW_PATH = "/aws/"
 )
@@ -245,6 +246,12 @@ func getTier(tier int) string {
 // separate goroutine.
 func publishDataToCloudwatch(ctx context.Context, message string) {
 	log().Debug("Sending logs to CW")
+	if !logStreamReady {
+		if err := createLogStream(ctx); err != nil {
+			log().Errorf("Failed to create log stream %v", err)
+			return
+		}
+	}
 	input := &cloudwatchlogs.PutLogEventsInput{
 		LogEvents: []types.InputLogEvent{{
 			Message:   aws.String(message),
@@ -254,13 +261,7 @@ func publishDataToCloudwatch(ctx context.Context, message string) {
 		LogStreamName: aws.String(logStreamName),
 	}
 
-	if sequenceToken == "" {
-		err := createLogStream(ctx)
-		if err != nil {
-			log().Errorf("Failed to create log stream %v", err)
-			return
-		}
-	} else {
+	if sequenceToken != "" {
 		input.SequenceToken = aws.String(sequenceToken)
 	}
 
@@ -412,6 +413,10 @@ func createLogStream(ctx context.Context) error {
 		LogStreamName: aws.String(name),
 	})
 
+	if err != nil {
+		return err
+	}
 	logStreamName = name
-	return err
+	logStreamReady = true
+	return nil
 }
