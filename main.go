@@ -143,7 +143,7 @@ func main() {
 			ctrlConfig.EnableTCPResetOnDeny, ctrlConfig.PolicyEventLogsDenyOnly))
 		ebpfClient.ReAttachEbpfProbes()
 
-		policyEndpointController = controllers.NewPolicyEndpointsReconciler(mgr.GetClient(), nodeIP, ebpfClient, ctrlConfig.EnableIPv6)
+		policyEndpointController = controllers.NewPolicyEndpointsReconciler(mgr.GetClient(), nodeIP, ebpfClient)
 		if nodeName != "" {
 			policyEndpointController.EnablePodSelectorMatching(mgr.GetAPIReader())
 			// Register the node-scoped Pod informer now so it starts and syncs with

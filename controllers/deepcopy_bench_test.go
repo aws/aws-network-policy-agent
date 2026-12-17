@@ -160,7 +160,7 @@ func BenchmarkPEReconcileReads(b *testing.B) {
 			name := fmt.Sprintf("pes=%d/endpoints=%d/pods=%d/%s", size.pes, size.endpoints, size.pods, mode.name)
 			b.Run(name, func(b *testing.B) {
 				reader := &cacheReader{pes: buildPEs("ns", size.pes, size.endpoints, size.pods), forceDeepCopy: mode.forceDeepCopy}
-				r := NewPolicyEndpointsReconciler(reader, benchNodeIP, nil, false)
+				r := NewPolicyEndpointsReconciler(reader, benchNodeIP, nil)
 				ctx := context.Background()
 				b.ReportAllocs()
 				b.ResetTimer()
@@ -212,7 +212,7 @@ func TestDeriveFirewallRules_DoesNotWriteIntoCachedSlices(t *testing.T) {
 			pe.Spec.PodSelectorEndpoints = []policyk8sawsv1.PodEndpoint{{HostIP: benchNodeIP, PodIP: "172.16.0.1", Name: "pod", Namespace: "ns"}}
 
 			reader := &cacheReader{pes: map[types.NamespacedName]*policyk8sawsv1.PolicyEndpoint{{Namespace: "ns", Name: pe.Name}: pe}}
-			r := NewPolicyEndpointsReconciler(reader, benchNodeIP, nil, false)
+			r := NewPolicyEndpointsReconciler(reader, benchNodeIP, nil)
 			ctx := context.Background()
 
 			_, podIdentifiers, _, _, _, err := r.deriveTargetPodsForParentNP(ctx, "np", "ns", pe.Name)
@@ -284,7 +284,7 @@ func TestFirewallRuleDerivation_LeavesCachedObjectsUnchanged(t *testing.T) {
 			snapshots[k] = pe.DeepCopy()
 		}
 
-		r := NewPolicyEndpointsReconciler(&cacheReader{pes: pes}, benchNodeIP, nil, false)
+		r := NewPolicyEndpointsReconciler(&cacheReader{pes: pes}, benchNodeIP, nil)
 		ctx := context.Background()
 		_, podIdentifiers, _, _, _, err := r.deriveTargetPodsForParentNP(ctx, "np", "ns", "np-aaaa")
 		assert.NoError(t, err)
@@ -300,7 +300,7 @@ func TestFirewallRuleDerivation_LeavesCachedObjectsUnchanged(t *testing.T) {
 				assert.NoError(t, err)
 			}
 			// CNI RPC path.
-			ingressRules, egressRules, err = r.DeriveFireWallRulesPerPodIdentifier(podIdentifier, "ns")
+			ingressRules, egressRules, _, _, err = r.DeriveFireWallRulesPerPodIdentifier(podIdentifier, "ns")
 			assert.NoError(t, err)
 			for _, rules := range [][]fwrp.EbpfFirewallRules{ingressRules, egressRules} {
 				_, err = processor.ComputeMapEntriesFromEndpointRules(rules)

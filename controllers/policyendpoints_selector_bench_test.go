@@ -65,7 +65,7 @@ func benchSelectorLookup(b *testing.B, pods, pes int, enabled bool) {
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 
-	r := NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", &ebpf.MockBpfClient{}, false)
+	r := NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", &ebpf.MockBpfClient{})
 	if enabled {
 		r.EnablePodSelectorMatching(nil)
 	}

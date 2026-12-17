@@ -89,7 +89,7 @@ func selTestClientBuilder(t *testing.T, objs ...client.Object) *fake.ClientBuild
 func newSelTestReconcilerWithClient(t *testing.T, enableMatching bool, recorded []utils.PolicyEndpointRef, k8sClient client.Client) *PolicyEndpointsReconciler {
 	t.Helper()
 
-	r := NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", &ebpf.MockBpfClient{}, false)
+	r := NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", &ebpf.MockBpfClient{})
 	if enableMatching {
 		r.EnablePodSelectorMatching(nil)
 	}
@@ -269,7 +269,7 @@ func TestDeriveRulesForNewPod_NotInCache_ReadsLabelsFromAPI(t *testing.T) {
 	}}
 	r.EnablePodSelectorMatching(reader)
 
-	_, egress, err := r.DeriveFireWallRulesForNewPod(selTestPodIdentifier, selTestNewPod)
+	_, egress, _, _, err := r.DeriveFireWallRulesForNewPod(selTestPodIdentifier, selTestNewPod)
 
 	require.NoError(t, err)
 	require.Len(t, egress, 1)
@@ -287,7 +287,7 @@ func TestDeriveRulesForNewPod_InCache_NoAPIRead(t *testing.T) {
 	reader := &selTestPodReader{}
 	r.EnablePodSelectorMatching(reader)
 
-	_, egress, err := r.DeriveFireWallRulesForNewPod(selTestPodIdentifier, selTestNewPod)
+	_, egress, _, _, err := r.DeriveFireWallRulesForNewPod(selTestPodIdentifier, selTestNewPod)
 
 	require.NoError(t, err)
 	assert.Len(t, egress, 1)
@@ -304,11 +304,13 @@ func TestDeriveRulesForNewPod_APIReadFails_FallsBackToRecordedList(t *testing.T)
 	reader := &selTestPodReader{}
 	r.EnablePodSelectorMatching(reader)
 
-	ingress, egress, err := r.DeriveFireWallRulesForNewPod(selTestPodIdentifier, selTestNewPod)
+	ingress, egress, ingressState, egressState, err := r.DeriveFireWallRulesForNewPod(selTestPodIdentifier, selTestNewPod)
 
 	require.NoError(t, err)
 	assert.Empty(t, egress)
-	assert.Len(t, ingress, 1, "ingress gets the existing catch-all entry")
+	assert.Equal(t, ebpf.POLICIES_APPLIED, egressState, "egress is isolated by the deny PE")
+	assert.Empty(t, ingress)
+	assert.Equal(t, ebpf.DEFAULT_ALLOW, ingressState, "no ingress policy, so ingress stays default allow")
 	assert.Equal(t, 1, reader.gets)
 }
 
@@ -322,7 +324,7 @@ func TestDeriveRulesPerPodIdentifier_NoLocalPods_NoAPIRead(t *testing.T) {
 	reader := &selTestPodReader{}
 	r.EnablePodSelectorMatching(reader)
 
-	_, _, err := r.DeriveFireWallRulesPerPodIdentifier(selTestPodIdentifier, selTestNamespace)
+	_, _, _, _, err := r.DeriveFireWallRulesPerPodIdentifier(selTestPodIdentifier, selTestNamespace)
 	require.NoError(t, err)
 	_, _, _, _, err = r.deriveIngressAndEgressFirewallRules(context.Background(), selTestPodIdentifier, selTestNamespace, "", false)
 	require.NoError(t, err)
