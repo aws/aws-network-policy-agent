@@ -389,29 +389,67 @@ int handle_ingress(struct __sk_buff *skb)
 			return BPF_OK;
 		}
 
-		switch (ip->protocol) {
-			case IPPROTO_TCP:
-				if (data + sizeof(*ip) + sizeof(*l4_tcp_hdr) > data_end) {
-					return BPF_OK;
+		// IP options move the transport header, so it is read from where ihl puts it.
+		// An ihl below 5 is malformed and leaves the ports at 0.
+		if (ip->ihl != 5) {
+			if (ip->ihl > 5) {
+				__u32 l4_off = ETH_HLEN + ip->ihl * 4;
+				if (ip->protocol == IPPROTO_TCP) {
+					struct tcphdr th;
+					if (bpf_skb_load_bytes(skb, l4_off, &th, sizeof(th)) == 0) {
+						l4_src_port = bpf_ntohs(th.source);
+						l4_dst_port = bpf_ntohs(th.dest);
+						is_tcp_syn = th.syn && !th.ack;
+					}
+				} else if (ip->protocol == IPPROTO_UDP || ip->protocol == IPPROTO_SCTP) {
+					__be16 ports[2];
+					if (bpf_skb_load_bytes(skb, l4_off, ports, sizeof(ports)) == 0) {
+						l4_src_port = bpf_ntohs(ports[0]);
+						l4_dst_port = bpf_ntohs(ports[1]);
+					}
 				}
-				l4_src_port = (((((unsigned short)(l4_tcp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_tcp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->dest) & 0xFF00) >> 8));
-				is_tcp_syn = l4_tcp_hdr->syn && !l4_tcp_hdr->ack;
-				break;
-			case IPPROTO_UDP:
-				if (data + sizeof(*ip) + sizeof(*l4_udp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_udp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_udp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->dest) & 0xFF00) >> 8));
-				break;
-			case IPPROTO_SCTP:
-				if (data + sizeof(*ip) + sizeof(*l4_sctp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_sctp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_sctp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->dest) & 0xFF00) >> 8));
-				break;
+			}
+		} else {
+			switch (ip->protocol) {
+				case IPPROTO_TCP:
+					if (data + sizeof(*ip) + sizeof(*l4_tcp_hdr) > data_end) {
+						return ipv4_short_l4_verdict(ip);
+					}
+					l4_src_port = (((((unsigned short)(l4_tcp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->source) & 0xFF00) >> 8));
+					l4_dst_port = (((((unsigned short)(l4_tcp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->dest) & 0xFF00) >> 8));
+					is_tcp_syn = l4_tcp_hdr->syn && !l4_tcp_hdr->ack;
+					break;
+				case IPPROTO_UDP:
+					if (data + sizeof(*ip) + sizeof(*l4_udp_hdr) > data_end) {
+						return ipv4_short_l4_verdict(ip);
+					}
+					l4_src_port = (((((unsigned short)(l4_udp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->source) & 0xFF00) >> 8));
+					l4_dst_port = (((((unsigned short)(l4_udp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->dest) & 0xFF00) >> 8));
+					break;
+				case IPPROTO_SCTP:
+					if (data + sizeof(*ip) + sizeof(*l4_sctp_hdr) > data_end) {
+						return ipv4_short_l4_verdict(ip);
+					}
+					l4_src_port = (((((unsigned short)(l4_sctp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->source) & 0xFF00) >> 8));
+					l4_dst_port = (((((unsigned short)(l4_sctp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->dest) & 0xFF00) >> 8));
+					break;
+			}
+		}
+
+		// Only the first fragment of a datagram carries the L4 header, so for a
+		// fragment with a non-zero offset the bytes read above are payload, not
+		// ports or flags. Discard what they produced. Ports of 0 match only
+		// a rule that applies to any port, so the fragment is still delivered
+		// wherever policy allows the peer on any port, as it is today.
+		// Dropping it instead would lose the whole datagram, since the receiver
+		// cannot reassemble without it. is_tcp_syn is reset too: left set from
+		// payload bytes, it could force a reverse-flow hit that is really an
+		// established response through full re-evaluation with the now-zeroed
+		// ports, which only an ANY_PORT rule matches.
+		if (bpf_ntohs(ip->frag_off) & IPV4_FRAG_OFFSET_BITS) {
+			l4_src_port = 0;
+			l4_dst_port = 0;
+			is_tcp_syn = false;
 		}
 
 		trie_key.prefix_len = 32;
