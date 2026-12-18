@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -49,50 +51,70 @@ func useSocket(t *testing.T) string {
 	return filepath.Join(dir, "ipamd.sock")
 }
 
+func fastOpts() retryOptions {
+	o := defaultRetryOptions()
+	o.initialBackoff = 20 * time.Millisecond
+	o.maxBackoff = 100 * time.Millisecond
+	o.attemptTimeout = 300 * time.Millisecond
+	return o
+}
+
 func TestRealGrpcIpamdStartsLate(t *testing.T) {
+	t.Parallel()
 	sock := useSocket(t)
 	f := &fakeIpamd{mode: "standard"}
-	time.AfterFunc(3*time.Second, func() { serveAt(t, sock, f) })
-	start := time.Now()
-	mode, multi, err := GetNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1), "unix://"+sock)
+	time.AfterFunc(500*time.Millisecond, func() { serveAt(t, sock, f) })
+	mode, multi, err := getNetworkPolicyConfigsWithRetry(context.Background(), testLog, "unix://"+sock, fastOpts())
 	require.NoError(t, err)
 	assert.Equal(t, "standard", mode)
 	assert.True(t, multi)
-	assert.Less(t, time.Since(start), 10*time.Second)
 	assert.Equal(t, int32(1), f.calls.Load())
 }
 
 func TestRealGrpcInvalidModeFailsFast(t *testing.T) {
+	t.Parallel()
 	sock := useSocket(t)
 	f := &fakeIpamd{mode: "bogus"}
 	serveAt(t, sock, f)
-	start := time.Now()
-	_, _, err := GetNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1), "unix://"+sock)
+	_, _, err := getNetworkPolicyConfigsWithRetry(context.Background(), testLog, "unix://"+sock, fastOpts())
 	require.Error(t, err)
 	assert.Equal(t, int32(1), f.calls.Load())
-	assert.Less(t, time.Since(start), 3*time.Second)
 }
 
 func TestRealGrpcUnimplementedFailsFast(t *testing.T) {
+	t.Parallel()
 	sock := useSocket(t)
-	serveAt(t, sock, &unimplementedIpamd{})
-	start := time.Now()
-	_, _, err := GetNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1), "unix://"+sock)
+	srv := &unimplementedIpamd{}
+	serveAt(t, sock, srv)
+	o := fastOpts()
+	fetches := 0
+	inner := o.fetch
+	o.fetch = func(ctx context.Context, log logger.Logger, a string, d time.Duration) (string, bool, error) {
+		fetches++
+		return inner(ctx, log, a, d)
+	}
+	_, _, err := getNetworkPolicyConfigsWithRetry(context.Background(), testLog, "unix://"+sock, o)
 	require.Error(t, err)
-	assert.Less(t, time.Since(start), 3*time.Second)
+	assert.Equal(t, 1, fetches)
 }
 
 func TestRealGrpcFirstAttemptTimesOutThenSucceeds(t *testing.T) {
-	if testing.Short() {
-		t.Skip("takes about 35 seconds")
-	}
+	t.Parallel()
 	sock := useSocket(t)
 	f := &fakeIpamd{mode: "strict"}
-	time.AfterFunc(33*time.Second, func() { serveAt(t, sock, f) })
-	start := time.Now()
-	mode, _, err := GetNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1), "unix://"+sock)
+	o := fastOpts()
+	var attemptErrs []error
+	inner := o.fetch
+	o.fetch = func(ctx context.Context, log logger.Logger, a string, d time.Duration) (string, bool, error) {
+		m, n, err := inner(ctx, log, a, d)
+		attemptErrs = append(attemptErrs, err)
+		return m, n, err
+	}
+	time.AfterFunc(2*o.attemptTimeout, func() { serveAt(t, sock, f) })
+	mode, _, err := getNetworkPolicyConfigsWithRetry(context.Background(), testLog, "unix://"+sock, o)
 	require.NoError(t, err)
 	assert.Equal(t, "strict", mode)
-	assert.Greater(t, time.Since(start), 30*time.Second)
-	assert.Less(t, time.Since(start), 40*time.Second)
+	require.GreaterOrEqual(t, len(attemptErrs), 2)
+	assert.True(t, isIpamdNotReady(attemptErrs[0]))
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(attemptErrs[0]), "first attempt must time out, not fail fast")
 }

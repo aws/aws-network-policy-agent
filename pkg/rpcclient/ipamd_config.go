@@ -16,6 +16,7 @@ package rpcclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	cnirpc "github.com/aws/amazon-vpc-cni-k8s/rpc"
@@ -26,35 +27,57 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-var (
-	fetchIpamdConfigs = getNetworkPolicyConfigsFromIpamd
-	ipamdRetryBackoff = time.Second
-	waitBeforeRetry   = sleepWithContext
+const (
+	ipamdConfigMaxRetries   = 5
+	ipamdRetryInitialWait   = time.Second
+	ipamdRetryMaxBackoff    = 10 * time.Second
+	ipamdConfigAttemptLimit = 30 * time.Second
 )
 
-const (
-	ipamdConfigMaxRetries = 5
-	ipamdRetryMaxBackoff  = 10 * time.Second
-)
+type fetchFunc func(ctx context.Context, log logger.Logger, address string, timeout time.Duration) (string, bool, error)
+
+type retryOptions struct {
+	fetch          fetchFunc
+	wait           func(ctx context.Context, d time.Duration) error
+	maxRetries     int
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+	attemptTimeout time.Duration
+}
+
+func defaultRetryOptions() retryOptions {
+	return retryOptions{
+		fetch:          getNetworkPolicyConfigsFromIpamd,
+		wait:           sleepWithContext,
+		maxRetries:     ipamdConfigMaxRetries,
+		initialBackoff: ipamdRetryInitialWait,
+		maxBackoff:     ipamdRetryMaxBackoff,
+		attemptTimeout: ipamdConfigAttemptLimit,
+	}
+}
 
 func GetNetworkPolicyConfigsWithRetry(ctx context.Context, log logger.Logger, address string) (string, bool, error) {
-	backoff := ipamdRetryBackoff
+	return getNetworkPolicyConfigsWithRetry(ctx, log, address, defaultRetryOptions())
+}
+
+func getNetworkPolicyConfigsWithRetry(ctx context.Context, log logger.Logger, address string, opts retryOptions) (string, bool, error) {
+	backoff := opts.initialBackoff
 	for attempt := 0; ; attempt++ {
-		npMode, isMultiNICEnabled, err := fetchIpamdConfigs(ctx, log, address)
+		npMode, isMultiNICEnabled, err := opts.fetch(ctx, log, address, opts.attemptTimeout)
 		if err == nil {
 			return npMode, isMultiNICEnabled, nil
 		}
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
-		if !isIpamdNotReady(err) || attempt == ipamdConfigMaxRetries {
+		if !isIpamdNotReady(err) || attempt == opts.maxRetries {
+			return "", false, fmt.Errorf("get network policy configs from ipamd at %s: %w", address, err)
+		}
+		log.Warnf("ipamd is not ready (attempt %d of %d): %v. Retrying in %s", attempt+1, opts.maxRetries+1, err, backoff)
+		if err := opts.wait(ctx, backoff); err != nil {
 			return "", false, err
 		}
-		log.Warnf("ipamd is not ready (attempt %d of %d): %v. Retrying in %s", attempt+1, ipamdConfigMaxRetries+1, err, backoff)
-		if err := waitBeforeRetry(ctx, backoff); err != nil {
-			return "", false, err
-		}
-		backoff = min(backoff*2, ipamdRetryMaxBackoff)
+		backoff = min(backoff*2, opts.maxBackoff)
 	}
 }
 
@@ -77,9 +100,9 @@ func isIpamdNotReady(err error) bool {
 	return code == codes.Unavailable || code == codes.DeadlineExceeded
 }
 
-func getNetworkPolicyConfigsFromIpamd(ctx context.Context, log logger.Logger, address string) (string, bool, error) {
+func getNetworkPolicyConfigsFromIpamd(ctx context.Context, log logger.Logger, address string, timeout time.Duration) (string, bool, error) {
 	log.Infof("Trying to establish GRPC connection to ipamd at %s", address)
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	grpcConn, err := New().Dial(ctx, address, GetDefaultServiceRetryConfig(), GetInsecureConnectionType(), GetFastReconnectParams())
 	if err != nil {
