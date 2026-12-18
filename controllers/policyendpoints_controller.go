@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"sync"
@@ -135,6 +136,10 @@ type PolicyEndpointsReconciler struct {
 	// last-change-trigger-time annotation value consumed, so each trigger
 	// time is observed at most once
 	lastObservedTriggerTimes sync.Map
+	// indexSeeded is set once the first reconcile has built podIdentifierToPolicyEndpointMap
+	// from every PolicyEndpoint in the cache. Guarded by indexSeedMutex.
+	indexSeeded    bool
+	indexSeedMutex sync.Mutex
 	// Maps pod Identifier to list of PolicyEndpoint resources ([]utils.PolicyEndpointRef)
 	podIdentifierToPolicyEndpointMap sync.Map
 	// Mutex for operations on PodIdentifierToPolicyEndpointMap
@@ -160,6 +165,9 @@ func (r *PolicyEndpointsReconciler) Reconcile(ctx context.Context, req EndpointR
 }
 
 func (r *PolicyEndpointsReconciler) reconcile(ctx context.Context, req EndpointRequest) error {
+	if err := r.seedPodIdentifierIndex(ctx); err != nil {
+		return err
+	}
 	policyEndpoint := &policyk8sawsv1.PolicyEndpoint{}
 	if err := r.k8sClient.Get(ctx, req.Endpoint, policyEndpoint, client.UnsafeDisableDeepCopy); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -173,6 +181,52 @@ func (r *PolicyEndpointsReconciler) reconcile(ctx context.Context, req EndpointR
 		return r.cleanUpPolicyEndpoint(ctx, req)
 	}
 	return r.reconcilePolicyEndpoint(ctx, policyEndpoint)
+}
+
+// seedPodIdentifierIndex fills podIdentifierToPolicyEndpointMap and networkPolicyToPodIdentifierMap
+// from every PolicyEndpoint in the cache, once, before the first reconcile writes anything. After a
+// restart both maps are empty, and PolicyEndpoints are reconciled one at a time, so without this a
+// pod's first write would carry only the rules of the policies reconciled so far. It writes no
+// eBPF state. An error leaves the index unseeded so the request is retried.
+func (r *PolicyEndpointsReconciler) seedPodIdentifierIndex(ctx context.Context) error {
+	r.indexSeedMutex.Lock()
+	defer r.indexSeedMutex.Unlock()
+	if r.indexSeeded {
+		return nil
+	}
+	list := &policyk8sawsv1.PolicyEndpointList{}
+	if err := r.k8sClient.List(ctx, list, client.UnsafeDisableDeepCopy); err != nil {
+		return fmt.Errorf("list PolicyEndpoints to build the pod index: %w", err)
+	}
+	type policyKey struct{ namespace, parent string }
+	byPolicy := map[policyKey][]*policyk8sawsv1.PolicyEndpoint{}
+	for i := range list.Items {
+		pe := &list.Items[i]
+		key := policyKey{pe.Namespace, pe.Spec.PolicyRef.Name}
+		byPolicy[key] = append(byPolicy[key], pe)
+	}
+	for key, pes := range byPolicy {
+		names := make([]string, 0, len(pes))
+		for _, pe := range pes {
+			names = append(names, pe.Name)
+		}
+		selected := map[string]bool{}
+		for _, pe := range pes {
+			_, _, clusterWide := r.deriveTargetPods(ctx, pe, key.parent, names)
+			maps.Copy(selected, clusterWide)
+		}
+		if len(selected) > 0 {
+			id := utils.GetNetworkPolicyIdentifier(key.parent, key.namespace)
+			if prior, ok := r.networkPolicyToPodIdentifierMap.Load(id); ok {
+				for _, pid := range prior.([]string) {
+					selected[pid] = true
+				}
+			}
+			r.networkPolicyToPodIdentifierMap.Store(id, slices.Collect(maps.Keys(selected)))
+		}
+	}
+	r.indexSeeded = true
+	return nil
 }
 
 // cleanUpPolicyEndpoint removes the slice's contribution under req.Parent and reprograms the

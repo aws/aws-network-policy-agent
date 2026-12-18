@@ -109,7 +109,7 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 				}
 				return nil
 			},
-		).MaxTimes(1)
+		).MaxTimes(2)
 
 		_, err := policyEndpointReconciler.Reconcile(context.TODO(), peRequestOf(&policyEndpoint))
 
@@ -639,6 +639,8 @@ func TestSameNamedNetworkPoliciesInDifferentNamespacesRemainIndependent(t *testi
 		func(ctx context.Context, list *policyendpoint.PolicyEndpointList, opts ...client.ListOption) error {
 			listOpts := (&client.ListOptions{}).ApplyOptions(opts)
 			switch listOpts.Namespace {
+			case "":
+				*list = policyendpoint.PolicyEndpointList{Items: []policyendpoint.PolicyEndpoint{policyEndpointA, policyEndpointB}}
 			case namespaceA:
 				*list = policyendpoint.PolicyEndpointList{Items: []policyendpoint.PolicyEndpoint{policyEndpointA}}
 			case namespaceB:
