@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -11,6 +12,9 @@ import (
 	v1 "k8s.io/api/core/v1"
 	network "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	npautils "github.com/aws/aws-network-policy-agent/pkg/utils"
+	"github.com/aws/aws-network-policy-agent/test/framework/utils"
 )
 
 /*
@@ -116,11 +120,17 @@ var _ = Describe("Allow policies through agent restarts", Ordered, func() {
 			Expect(err).ToNot(HaveOccurred())
 		}
 
+		serverID := serverPodIdentifier(server)
+		before := ingressEntryCount(nodeName, serverID)
+		Expect(before).To(BeNumerically(">=", len(clients)), "the server's ingress map should hold an entry per allowed client")
+
 		for i := 1; i <= multiRestarts; i++ {
 			By(fmt.Sprintf("Restarting the agent on the server's node (%d/%d)", i, multiRestarts))
 			restartAgentOn(nodeName)
 			waitForDaemonSetRollout()
 			time.Sleep(bpfSettleInterval)
+			Expect(ingressEntryCount(nodeName, serverID)).To(Equal(before),
+				"after restart %d the server's ingress map lost or gained entries", i)
 		}
 
 		By("Stopping the probers")
@@ -150,3 +160,34 @@ var _ = Describe("Allow policies through agent restarts", Ordered, func() {
 		}
 	})
 })
+
+func serverPodIdentifier(pod *v1.Pod) string {
+	return npautils.GetPodIdentifier(pod.Name, pod.Namespace)
+}
+
+// ingressEntryCount is the number of entries in the pod's pinned ingress map, read with the
+// node CLI. It counts the "Key" lines of the dump, one per entry.
+func ingressEntryCount(nodeName, podIdentifier string) int {
+	checkPod := utils.BuildBPFCheckPod(namespace, nodeName)
+	checkPod, err := fw.PodManager.CreateAndWaitTillPodIsRunning(ctx, checkPod, podReadyTimeout)
+	Expect(err).ToNot(HaveOccurred())
+	defer fw.PodManager.DeleteAndWaitTillPodIsDeleted(ctx, checkPod)
+
+	cli := []string{"chroot", "/host", "/opt/cni/bin/aws-eks-na-cli", "ebpf"}
+	out, err := fw.PodManager.ExecInPod(namespace, checkPod.Name, append(cli, "loaded-ebpfdata"))
+	Expect(err).ToNot(HaveOccurred())
+	state, err := utils.ParseLoadedEBPFData(out)
+	Expect(err).ToNot(HaveOccurred())
+	mapID, ok := state.MapIDs[podIdentifier+"/ingress_map"]
+	Expect(ok).To(BeTrue(), "no ingress_map for %s in %v", podIdentifier, state.MapIDs)
+
+	dump, err := fw.PodManager.ExecInPod(namespace, checkPod.Name, append(cli, "dump-maps", strconv.Itoa(mapID)))
+	Expect(err).ToNot(HaveOccurred())
+	count := 0
+	for _, l := range strings.Split(dump, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "Key") {
+			count++
+		}
+	}
+	return count
+}
