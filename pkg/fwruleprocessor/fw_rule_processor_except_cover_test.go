@@ -2,7 +2,6 @@ package fwruleprocessor
 
 import (
 	"fmt"
-	"net"
 	"net/netip"
 	"strings"
 	"testing"
@@ -122,9 +121,7 @@ func TestComputeMapEntries_ExceptMustCoverWholeTarget(t *testing.T) {
 
 func TestCIDRTrie_CoversCIDR(t *testing.T) {
 	trie := newCIDRTrie()
-	trie.insert("10.0.0.80/30")
-	trie.insert("10.1.0.0/16")
-	trie.insert("2001:db8::/64")
+	insertAll(t, trie, "10.0.0.80/30", "10.1.0.0/16", "2001:db8::/64")
 	tests := []struct {
 		target string
 		want   bool
@@ -141,11 +138,11 @@ func TestCIDRTrie_CoversCIDR(t *testing.T) {
 		{"2001:db8::/48", false},
 	}
 	for _, tt := range tests {
-		_, target, err := net.ParseCIDR(tt.target)
+		target, err := netip.ParsePrefix(tt.target)
 		if err != nil {
 			t.Fatalf("parse %s: %v", tt.target, err)
 		}
 		assert.Equal(t, tt.want, trie.coversCIDR(target), tt.target)
 	}
-	assert.False(t, trie.coversCIDR(nil))
+	assert.False(t, trie.coversCIDR(netip.Prefix{}))
 }
