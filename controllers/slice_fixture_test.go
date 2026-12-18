@@ -543,6 +543,7 @@ func (fx *peFixture) assertRulesCleared(podIdentifier string) {
 }
 
 func (fx *peFixture) reconcile(name string) error {
+	fx.r.indexSeeded = true
 	pe := fx.store[name]
 	return fx.r.reconcilePolicyEndpoint(context.TODO(), &pe)
 }

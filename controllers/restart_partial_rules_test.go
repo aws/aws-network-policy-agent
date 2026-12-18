@@ -1,7 +1,6 @@
 package controllers
 
 import (
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,7 +10,7 @@ import (
 // After an agent restart the pod-to-policy index is empty and PolicyEndpoints are reconciled one
 // at a time. Each write for a pod must carry the rules of every policy selecting it, not only
 // the policies reconciled so far.
-func TestRestart_FirstPassNeverWritesPartialRuleSet(t *testing.T) {
+func TestRestart_ReconcileNeverWritesPartialRuleSet(t *testing.T) {
 	cases := []struct {
 		name        string
 		slices      []sliceSpec
@@ -56,10 +55,32 @@ func TestRestart_FirstPassNeverWritesPartialRuleSet(t *testing.T) {
 				}
 			}
 			for pod, want := range tc.wantIngress {
-				got := cidrsOf(fx.bpf.IngressByIdentifier[identifierOf(pod)])
-				slices.Sort(got)
-				assert.Equal(t, want, got, "final ingress rules of %s", pod)
+				got, written := fx.bpf.IngressByIdentifier[identifierOf(pod)]
+				require.True(t, written, "ingress rules of %s were never written", pod)
+				assert.ElementsMatch(t, want, cidrsOf(got), "final ingress rules of %s", pod)
+			}
+			for pod, want := range tc.wantEgress {
+				got, written := fx.bpf.EgressByIdentifier[identifierOf(pod)]
+				require.True(t, written, "egress rules of %s were never written", pod)
+				assert.ElementsMatch(t, want, cidrsOf(got), "final egress rules of %s", pod)
 			}
 		})
 	}
+}
+
+// A PolicyEndpoint that is being deleted must not contribute rules through the seed.
+func TestRestart_SeedSkipsTerminatingPolicyEndpoints(t *testing.T) {
+	fx := newPEFixture(t)
+	fx.setSlices(
+		sliceSpec{name: "np-1-aaaaa", parent: "np-1", pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("10.0.1.0/24")}},
+		sliceSpec{name: "np-2-aaaaa", parent: "np-2", pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("10.0.2.0/24")}},
+	)
+	fx.markDeleting("np-2-aaaaa")
+
+	require.NoError(t, fx.reconcileEvent("np-1-aaaaa"))
+
+	got, written := fx.bpf.IngressByIdentifier[identifierOf("web-aaa")]
+	require.True(t, written)
+	assert.ElementsMatch(t, []string{"10.0.1.0/24"}, cidrsOf(got))
+	assert.NotContains(t, fx.identifierSlices(identifierOf("web-aaa")), "np-2-aaaaa")
 }

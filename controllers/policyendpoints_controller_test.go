@@ -102,6 +102,7 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 			},
 		).MaxTimes(3)
 
+		// The first reconcile seeds the pod index with one cluster-wide List.
 		mockClient.EXPECT().List(gomock.Any(), gomock.AssignableToTypeOf(&policyendpoint.PolicyEndpointList{}), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, list *policyendpoint.PolicyEndpointList, opts ...client.ListOption) error {
 				*list = policyendpoint.PolicyEndpointList{
@@ -109,7 +110,16 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 				}
 				return nil
 			},
-		).MaxTimes(2)
+		).Times(1)
+
+		mockClient.EXPECT().List(gomock.Any(), gomock.AssignableToTypeOf(&policyendpoint.PolicyEndpointList{}), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, list *policyendpoint.PolicyEndpointList, opts ...client.ListOption) error {
+				*list = policyendpoint.PolicyEndpointList{
+					Items: []policyendpoint.PolicyEndpoint{policyEndpoint},
+				}
+				return nil
+			},
+		).MaxTimes(1)
 
 		_, err := policyEndpointReconciler.Reconcile(context.TODO(), peRequestOf(&policyEndpoint))
 

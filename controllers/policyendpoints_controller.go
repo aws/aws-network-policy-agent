@@ -187,7 +187,7 @@ func (r *PolicyEndpointsReconciler) reconcile(ctx context.Context, req EndpointR
 // from every PolicyEndpoint in the cache, once, before the first reconcile writes anything. After a
 // restart both maps are empty, and PolicyEndpoints are reconciled one at a time, so without this a
 // pod's first write would carry only the rules of the policies reconciled so far. It writes no
-// eBPF state. An error leaves the index unseeded so the request is retried.
+// eBPF state, and it covers the reconcile path only. An error leaves the index unseeded so the request is retried.
 func (r *PolicyEndpointsReconciler) seedPodIdentifierIndex(ctx context.Context) error {
 	r.indexSeedMutex.Lock()
 	defer r.indexSeedMutex.Unlock()
@@ -202,6 +202,9 @@ func (r *PolicyEndpointsReconciler) seedPodIdentifierIndex(ctx context.Context) 
 	byPolicy := map[policyKey][]*policyk8sawsv1.PolicyEndpoint{}
 	for i := range list.Items {
 		pe := &list.Items[i]
+		if !pe.DeletionTimestamp.IsZero() {
+			continue
+		}
 		key := policyKey{pe.Namespace, pe.Spec.PolicyRef.Name}
 		byPolicy[key] = append(byPolicy[key], pe)
 	}
@@ -216,13 +219,8 @@ func (r *PolicyEndpointsReconciler) seedPodIdentifierIndex(ctx context.Context) 
 			maps.Copy(selected, clusterWide)
 		}
 		if len(selected) > 0 {
-			id := utils.GetNetworkPolicyIdentifier(key.parent, key.namespace)
-			if prior, ok := r.networkPolicyToPodIdentifierMap.Load(id); ok {
-				for _, pid := range prior.([]string) {
-					selected[pid] = true
-				}
-			}
-			r.networkPolicyToPodIdentifierMap.Store(id, slices.Collect(maps.Keys(selected)))
+			r.networkPolicyToPodIdentifierMap.Store(utils.GetNetworkPolicyIdentifier(key.parent, key.namespace),
+				slices.Collect(maps.Keys(selected)))
 		}
 	}
 	r.indexSeeded = true
