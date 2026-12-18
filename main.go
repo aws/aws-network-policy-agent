@@ -17,24 +17,16 @@ limitations under the License.
 package main
 
 import (
-	"context"
-	"errors"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
-	"time"
 
-	cnirpc "github.com/aws/amazon-vpc-cni-k8s/rpc"
 	"github.com/aws/aws-network-policy-agent/pkg/ebpf"
 	"github.com/aws/aws-network-policy-agent/pkg/rpc"
 	"github.com/aws/aws-network-policy-agent/pkg/rpcclient"
-	"github.com/aws/aws-network-policy-agent/pkg/utils"
 	"github.com/aws/aws-network-policy-agent/pkg/utils/imds"
 	"github.com/aws/aws-network-policy-agent/pkg/version"
 	"github.com/samber/lo"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/aws/aws-network-policy-agent/pkg/logger"
 
@@ -59,15 +51,6 @@ var (
 	scheme              = runtime.NewScheme()
 	LOCAL_IPAMD_ADDRESS = "unix:///var/run/aws-node/ipamd.sock"
 	npaSocketPath       = "/var/run/aws-node/npa.sock"
-
-	fetchIpamdConfigs = getNetworkPolicyConfigsFromIpamd
-	ipamdRetryBackoff = time.Second
-	waitBeforeRetry   = sleepWithContext
-)
-
-const (
-	ipamdConfigMaxRetries = 5
-	ipamdRetryMaxBackoff  = 10 * time.Second
 )
 
 func init() {
@@ -133,7 +116,7 @@ func main() {
 			nodeIP = lo.Must1(imds.GetMetaData("ipv6"))
 		}
 
-		npMode, isMultiNICEnabled := lo.Must2(getNetworkPolicyConfigsWithRetry(ctx, log))
+		npMode, isMultiNICEnabled := lo.Must2(rpcclient.GetNetworkPolicyConfigsWithRetry(ctx, log, LOCAL_IPAMD_ADDRESS))
 
 		ebpfClient := lo.Must1(ebpf.NewBpfClient(ctx, nodeIP, ctrlConfig.EnablePolicyEventLogs, ctrlConfig.EnableCloudWatchLogs,
 			ctrlConfig.EnableIPv6, ctrlConfig.ConntrackCacheCleanupPeriod, ctrlConfig.ConntrackCacheTableSize, npMode, isMultiNICEnabled, ctrlConfig.LogLevel,
@@ -225,70 +208,4 @@ func loadControllerConfig() (config.ControllerConfig, []string, error) {
 	}
 
 	return controllerConfig, extra, nil
-}
-
-func getNetworkPolicyConfigsWithRetry(ctx context.Context, log logger.Logger) (string, bool, error) {
-	backoff := ipamdRetryBackoff
-	for attempt := 0; ; attempt++ {
-		npMode, isMultiNICEnabled, err := fetchIpamdConfigs(ctx, log)
-		if err == nil {
-			return npMode, isMultiNICEnabled, nil
-		}
-		if ctx.Err() != nil {
-			return "", false, ctx.Err()
-		}
-		if !isIpamdNotReady(err) || attempt == ipamdConfigMaxRetries {
-			return "", false, err
-		}
-		log.Warnf("ipamd is not ready (attempt %d of %d): %v. Retrying in %s", attempt+1, ipamdConfigMaxRetries+1, err, backoff)
-		if err := waitBeforeRetry(ctx, backoff); err != nil {
-			return "", false, err
-		}
-		backoff = min(backoff*2, ipamdRetryMaxBackoff)
-	}
-}
-
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
-func isIpamdNotReady(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	code := status.Code(err)
-	return code == codes.Unavailable || code == codes.DeadlineExceeded
-}
-
-func getNetworkPolicyConfigsFromIpamd(ctx context.Context, log logger.Logger) (string, bool, error) {
-	log.Infof("Trying to establish GRPC connection to ipamd at %s", LOCAL_IPAMD_ADDRESS)
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	grpcConn, err := rpcclient.New().Dial(ctx, LOCAL_IPAMD_ADDRESS, rpcclient.GetDefaultServiceRetryConfig(), rpcclient.GetInsecureConnectionType(), rpcclient.GetFastReconnectParams())
-	if err != nil {
-		log.Errorf("Failed to connect to ipamd at %s: %v", LOCAL_IPAMD_ADDRESS, err)
-		return "", false, err
-	}
-	defer grpcConn.Close()
-
-	ipamd := cnirpc.NewConfigServerBackendClient(grpcConn)
-	resp, err := ipamd.GetNetworkPolicyConfigs(ctx, &emptypb.Empty{})
-	if err != nil {
-		log.Errorf("Failed to get network policy configs %v", err)
-		return "", false, err
-	}
-	log.Infof("Connected to ipamd at %s. NetworkPolicyMode: %s MultiNICEnabled: %v", LOCAL_IPAMD_ADDRESS, resp.NetworkPolicyMode, resp.MultiNICEnabled)
-	if !utils.IsValidNetworkPolicyEnforcingMode(resp.NetworkPolicyMode) {
-		err = errors.New("Invalid Network Policy Mode")
-		log.Errorf("Invalid Network Policy Mode from ipamd %s error: %v", resp.NetworkPolicyMode, err)
-		return "", false, err
-	}
-	return resp.NetworkPolicyMode, resp.MultiNICEnabled, nil
 }

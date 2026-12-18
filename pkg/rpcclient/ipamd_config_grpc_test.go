@@ -1,4 +1,4 @@
-package main
+package rpcclient
 
 import (
 	"context"
@@ -43,14 +43,10 @@ func serveAt(t *testing.T, sock string, srv cnirpc.ConfigServerBackendServer) {
 }
 
 func useSocket(t *testing.T) string {
-	orig := LOCAL_IPAMD_ADDRESS
-	t.Cleanup(func() { LOCAL_IPAMD_ADDRESS = orig })
 	dir, err := os.MkdirTemp("/tmp", "ipd")
 	require.NoError(t, err)
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "ipamd.sock")
-	LOCAL_IPAMD_ADDRESS = "unix://" + sock
-	return sock
+	return filepath.Join(dir, "ipamd.sock")
 }
 
 func TestRealGrpcIpamdStartsLate(t *testing.T) {
@@ -58,7 +54,7 @@ func TestRealGrpcIpamdStartsLate(t *testing.T) {
 	f := &fakeIpamd{mode: "standard"}
 	time.AfterFunc(3*time.Second, func() { serveAt(t, sock, f) })
 	start := time.Now()
-	mode, multi, err := getNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1))
+	mode, multi, err := GetNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1), "unix://"+sock)
 	require.NoError(t, err)
 	assert.Equal(t, "standard", mode)
 	assert.True(t, multi)
@@ -71,7 +67,7 @@ func TestRealGrpcInvalidModeFailsFast(t *testing.T) {
 	f := &fakeIpamd{mode: "bogus"}
 	serveAt(t, sock, f)
 	start := time.Now()
-	_, _, err := getNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1))
+	_, _, err := GetNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1), "unix://"+sock)
 	require.Error(t, err)
 	assert.Equal(t, int32(1), f.calls.Load())
 	assert.Less(t, time.Since(start), 3*time.Second)
@@ -81,7 +77,7 @@ func TestRealGrpcUnimplementedFailsFast(t *testing.T) {
 	sock := useSocket(t)
 	serveAt(t, sock, &unimplementedIpamd{})
 	start := time.Now()
-	_, _, err := getNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1))
+	_, _, err := GetNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1), "unix://"+sock)
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 3*time.Second)
 }
@@ -94,7 +90,7 @@ func TestRealGrpcFirstAttemptTimesOutThenSucceeds(t *testing.T) {
 	f := &fakeIpamd{mode: "strict"}
 	time.AfterFunc(33*time.Second, func() { serveAt(t, sock, f) })
 	start := time.Now()
-	mode, _, err := getNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1))
+	mode, _, err := GetNetworkPolicyConfigsWithRetry(context.Background(), logger.New("info", "stdout", 1, 1), "unix://"+sock)
 	require.NoError(t, err)
 	assert.Equal(t, "strict", mode)
 	assert.Greater(t, time.Since(start), 30*time.Second)

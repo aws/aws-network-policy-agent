@@ -1,4 +1,4 @@
-package main
+package rpcclient
 
 import (
 	"context"
@@ -46,14 +46,14 @@ func TestGetNetworkPolicyConfigsWithRetry(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := 0
 			waits = nil
-			fetchIpamdConfigs = func(context.Context, logger.Logger) (string, bool, error) {
+			fetchIpamdConfigs = func(context.Context, logger.Logger, string) (string, bool, error) {
 				calls++
 				if calls <= len(tt.errs) {
 					return "", false, tt.errs[calls-1]
 				}
 				return "standard", true, nil
 			}
-			mode, multiNIC, err := getNetworkPolicyConfigsWithRetry(context.Background(), log)
+			mode, multiNIC, err := GetNetworkPolicyConfigsWithRetry(context.Background(), log, "unix://ipamd.test")
 			assert.Equal(t, tt.wantCalls, calls)
 			assert.Equal(t, tt.wantWaits, waits)
 			if tt.wantErr {
@@ -73,12 +73,12 @@ func TestGetNetworkPolicyConfigsWithRetryStopsOnShutdown(t *testing.T) {
 	ipamdRetryBackoff = time.Hour
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
-	fetchIpamdConfigs = func(context.Context, logger.Logger) (string, bool, error) {
+	fetchIpamdConfigs = func(context.Context, logger.Logger, string) (string, bool, error) {
 		calls++
 		cancel()
 		return "", false, status.Error(codes.Unavailable, "ipamd not serving")
 	}
-	_, _, err := getNetworkPolicyConfigsWithRetry(ctx, logger.New("info", "stdout", 1, 1))
+	_, _, err := GetNetworkPolicyConfigsWithRetry(ctx, logger.New("info", "stdout", 1, 1), "unix://ipamd.test")
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, 1, calls)
 }
@@ -90,13 +90,13 @@ func TestGetNetworkPolicyConfigsWithRetryStopsDuringBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	calls := 0
-	fetchIpamdConfigs = func(context.Context, logger.Logger) (string, bool, error) {
+	fetchIpamdConfigs = func(context.Context, logger.Logger, string) (string, bool, error) {
 		calls++
 		time.AfterFunc(50*time.Millisecond, cancel)
 		return "", false, status.Error(codes.Unavailable, "ipamd not serving")
 	}
 	start := time.Now()
-	_, _, err := getNetworkPolicyConfigsWithRetry(ctx, logger.New("info", "stdout", 1, 1))
+	_, _, err := GetNetworkPolicyConfigsWithRetry(ctx, logger.New("info", "stdout", 1, 1), "unix://ipamd.test")
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, 1, calls)
 	assert.Less(t, time.Since(start), 5*time.Second)
