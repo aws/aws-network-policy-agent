@@ -54,7 +54,7 @@ func NewFirewallRuleProcessor(nodeIP string, hostMask string, enableIPv6 bool) *
 // be used to update ebpf maps
 //
 // How it works:
-//   1. A default allow-all entry is added for the node IP to ensure local node traffic is always permitted.
+//   1. Rules whose CIDR is the node's own host address are skipped.
 //   2. The list of firewall rules is sorted by prefix length in ascending order. This is crucial for
 //      handling overlapping CIDRs because longest-prefix matches win in LPM TRIE.
 //   3. Each rule is normalized:
@@ -71,6 +71,8 @@ func NewFirewallRuleProcessor(nodeIP string, hostMask string, enableIPv6 bool) *
 //        - This ensures specific excluded IP ranges override broader allow rules correctly in the LPM match tree.
 //   6. Finally, all CIDRs are encoded into trie keys and their corresponding merged/derived L4 info is encoded
 //      into the values, forming the output map.
+//   7. An allow-all entry for the node IP is written last, so that no rule or except can override it and
+//      local node traffic is always permitted.
 
 func (f *FirewallRuleProcessor) ComputeMapEntriesFromEndpointRules(firewallRules []EbpfFirewallRules) (map[string][]byte, error) {
 
@@ -85,12 +87,6 @@ func (f *FirewallRuleProcessor) ComputeMapEntriesFromEndpointRules(firewallRules
 	// suppress another rule's ports when a narrower CIDR inherits coverage.
 	nonHostCIDRs := make(map[string][]cidrContribution)
 	containmentTrie := newCIDRTrie()
-
-	//Traffic from the local node should always be allowed. Add NodeIP by default to map entries.
-	_, mapKey, _ := net.ParseCIDR(f.nodeIP + f.hostMask)
-	key := utils.ComputeTrieKey(*mapKey, f.enableIPv6)
-	value := utils.ComputeTrieValue([]v1alpha1.Port{}, true, false)
-	firewallMap[string(key)] = value
 
 	// Canonicalize each CIDR (mask off host bits) before sorting and before it is
 	// used as the cidrsMap key. A rule expressed with host bits set - e.g.
@@ -213,6 +209,11 @@ func (f *FirewallRuleProcessor) ComputeMapEntriesFromEndpointRules(firewallRules
 		}
 		firewallMap[string(firewallKey)] = utils.ComputeTrieValue(value.L4Info, false, false)
 	}
+
+	// Keep local-node traffic, including kubelet probes, allowed even if a policy excepts the node IP.
+	_, nodeCIDR, _ := net.ParseCIDR(f.nodeIP + f.hostMask)
+	nodeKey := utils.ComputeTrieKey(*nodeCIDR, f.enableIPv6)
+	firewallMap[string(nodeKey)] = utils.ComputeTrieValue([]v1alpha1.Port{}, true, false)
 
 	return firewallMap, nil
 }
