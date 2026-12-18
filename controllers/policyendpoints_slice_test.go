@@ -61,7 +61,11 @@ func TestPolicySlices_ProgrammingAcrossSlices(t *testing.T) {
 		assert.ElementsMatch(t, []string{"10.0.0.0/8", "172.16.0.0/12"}, fx.egressCIDRs(nginx))
 	})
 
-	t.Run("an un-isolated direction gets an allow-all entry", func(t *testing.T) {
+	t.Run("an un-isolated direction uses DEFAULT_ALLOW pod_state, not a catch-all entry", func(t *testing.T) {
+		// Regression test: an ingress-only NP must not write a 0.0.0.0/0
+		// catch-all to the egress map (which would bypass a Baseline deny-egress CNP).
+		// Instead the egress direction is marked DEFAULT_ALLOW so the eBPF namespace tier
+		// returns PASS and the Baseline tier can still apply its deny.
 		fx := newPEFixture(t)
 		fx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
 			pods:    []podRef{localPod("nginx-aaa", "10.1.1.1")},
@@ -69,10 +73,12 @@ func TestPolicySlices_ProgrammingAcrossSlices(t *testing.T) {
 
 		require.NoError(t, fx.reconcile("np-1-aaaaa"))
 
-		// Without PodIsolation the egress direction has no rules of its own, and the pod
-		// state is POLICIES_APPLIED, so omitting the allow-all would drop all egress.
-		assert.Contains(t, fx.egressCIDRs(nginx), "0.0.0.0/0",
-			"an un-isolated direction with no rules must receive an allow-all entry")
+		assert.NotContains(t, fx.egressCIDRs(nginx), "0.0.0.0/0",
+			"a non-isolated direction must not have a catch-all entry")
+		assert.Equal(t, ebpf.DEFAULT_ALLOW, fx.bpf.LastEgressPodState,
+			"the non-isolated egress direction must use DEFAULT_ALLOW pod_state")
+		assert.Equal(t, ebpf.POLICIES_APPLIED, fx.bpf.LastIngressPodState,
+			"the ingress direction with rules must use POLICIES_APPLIED pod_state")
 	})
 
 	t.Run("a slice carrying only rules still applies to pods named by a sibling slice", func(t *testing.T) {
@@ -319,24 +325,32 @@ func TestPolicySlices_NodeScopedCleanup(t *testing.T) {
 			"identifiers with detached probes must not be written to")
 	})
 
-	t.Run("losing one direction's rules during cleanup re-adds that direction's allow-all", func(t *testing.T) {
+	t.Run("losing one direction's rules during cleanup sets DEFAULT_ALLOW state for that direction", func(t *testing.T) {
+		ingressState := func(m *ebpf.MockBpfClient, k ebpf.PodStateKey) int { return m.IngressPodStateByIdentifier[k] }
+		egressState := func(m *ebpf.MockBpfClient, k ebpf.PodStateKey) int { return m.EgressPodStateByIdentifier[k] }
 		for _, tc := range []struct {
-			name      string
-			survivor  sliceSpec
-			emptied   func(*peFixture, string) []string
-			remaining func(*peFixture, string) []string
+			name           string
+			survivor       sliceSpec
+			emptied        func(*peFixture, string) []string
+			emptiedState   func(*ebpf.MockBpfClient, ebpf.PodStateKey) int
+			remaining      func(*peFixture, string) []string
+			remainingState func(*ebpf.MockBpfClient, ebpf.PodStateKey) int
 		}{
 			{
-				name:      "egress emptied",
-				survivor:  sliceSpec{name: "np-2-aaaaa", parent: "np-2", ingress: []ruleRef{allow("192.168.90.9/32")}},
-				emptied:   (*peFixture).egressCIDRs,
-				remaining: (*peFixture).ingressCIDRs,
+				name:           "egress emptied",
+				survivor:       sliceSpec{name: "np-2-aaaaa", parent: "np-2", ingress: []ruleRef{allow("192.168.90.9/32")}},
+				emptied:        (*peFixture).egressCIDRs,
+				emptiedState:   egressState,
+				remaining:      (*peFixture).ingressCIDRs,
+				remainingState: ingressState,
 			},
 			{
-				name:      "ingress emptied",
-				survivor:  sliceSpec{name: "np-2-aaaaa", parent: "np-2", egress: []ruleRef{allow("192.168.91.9/32")}},
-				emptied:   (*peFixture).ingressCIDRs,
-				remaining: (*peFixture).egressCIDRs,
+				name:           "ingress emptied",
+				survivor:       sliceSpec{name: "np-2-aaaaa", parent: "np-2", egress: []ruleRef{allow("192.168.91.9/32")}},
+				emptied:        (*peFixture).ingressCIDRs,
+				emptiedState:   ingressState,
+				remaining:      (*peFixture).egressCIDRs,
+				remainingState: egressState,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -362,14 +376,16 @@ func TestPolicySlices_NodeScopedCleanup(t *testing.T) {
 					ingress: []ruleRef{allow("192.168.90.1/32")}}, survivor)
 				require.NoError(t, fx.reconcile("np-1-aaaaa"))
 
-				state, ok := fx.podState(nginx)
-				require.True(t, ok)
-				require.Equal(t, ebpf.POLICIES_APPLIED, state,
-					"the identifier is still selected, so the datapath consults its maps")
+				k := ebpf.PodStateKey{PodIdentifier: nginx, MapKey: ebpf.POD_STATE_MAP_KEY}
 				assert.NotEmpty(t, tc.remaining(fx, nginx), "the surviving direction keeps its rules")
-				assert.Contains(t, tc.emptied(fx, nginx), "0.0.0.0/0",
-					"a direction left with no rules while POLICIES_APPLIED must get an allow-all, "+
-						"or the datapath drops all of that direction's traffic")
+				assert.Equal(t, ebpf.POLICIES_APPLIED, tc.remainingState(fx.bpf, k),
+					"the surviving direction is still enforced")
+				// The emptied direction has no rules and no isolation. It must be DEFAULT_ALLOW
+				// with an empty map: POLICIES_APPLIED over an empty map is deny-all, and a
+				// 0.0.0.0/0 catch-all would short-circuit the Baseline tier.
+				assert.Empty(t, tc.emptied(fx, nginx), "the emptied direction has no rules")
+				assert.Equal(t, ebpf.DEFAULT_ALLOW, tc.emptiedState(fx.bpf, k),
+					"the emptied direction must be DEFAULT_ALLOW so the namespace tier passes to Baseline")
 			})
 		}
 	})

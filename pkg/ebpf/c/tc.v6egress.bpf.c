@@ -145,6 +145,7 @@ struct bpf_map_def_pvt aws_tc_config;
 struct bpf_map_def_pvt aws_tcp_reset_pending;
 
 #include "rst_on_deny.h"
+#include "helper.h"
 
 static __always_inline int evaluateClusterPolicyByLookUp(struct keystruct trie_key, struct conntrack_key flow_key, __u32 *admin_tier_priority, __u8 *baseline_tier_action, __u32 *baseline_tier_priority) {
 
@@ -201,7 +202,7 @@ static __always_inline int evaluateNamespacePolicyByLookUp(struct keystruct trie
 	}
 
 	for (int i = 0; i < MAX_PORT_PROTOCOL; i++, trie_val++){
-		if (trie_val->protocol == RESERVED_IP_PROTOCOL) {
+		if (trie_val->protocol == RESERVED_IP_PROTOCOL || trie_val->protocol == 0) {
 			return ACTION_DENY;
 		}
 
@@ -232,9 +233,9 @@ static __always_inline int evaluateNamespacePolicyByLookUp(struct keystruct trie
 // record_flow is false for a TCP RST that starts no known flow while TCP reset
 // on deny is on. The ingress program's RST can reach here as the pod's own
 // (its pending entry overwritten by a second SYN on the tuple, or evicted),
-// and a flow recorded for it would let the client's next SYN in as a reply,
-// without ingress evaluation. With the flag off no such RST exists, so pods'
-// RSTs are recorded as before.
+// and a flow recorded for it would let the client's packets on that tuple in
+// as replies, without ingress evaluation. With the flag off no such RST
+// exists, so pods' RSTs are recorded as before.
 static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntrack_key flow_key, __u8 pod_state_val, struct data_t *evt, int pod_state,
 	bool record_flow) {
 
@@ -365,12 +366,30 @@ int handle_egress(struct __sk_buff *skb)
 	struct conntrack_key reverse_flow_key;
 	bool is_tcp_rst = false;
 	struct conntrack_value *reverse_flow_val;
+	bool is_tcp_syn = false;
 	struct data_t evt = {};
 	void *data_end = (void *)(long)skb->data_end;
 	void *data = (void *)(long)skb->data;
 
  	__builtin_memset(&flow_key, 0, sizeof(flow_key));
 	__builtin_memset(&reverse_flow_key, 0, sizeof(reverse_flow_key));
+
+	/* Linearize the L2+L3+L4 headers so a packet whose headers sit in
+	 * non-linear skb frags reaches the policy evaluator: the verifier can
+	 * read only [skb->data, skb->data_end), which covers only the linear
+	 * region. The pre-check keeps already-linear packets on the direct
+	 * fast path, so the helper (and its clone-copy / allocation via
+	 * skb_ensure_writable) only runs when needed. Fail closed on helper
+	 * error, then re-derive data/data_end. */
+	__u32 need = sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + sizeof(struct tcphdr);
+	if (need > skb->len)
+		need = skb->len;
+	if (data + need > data_end) {
+		if (bpf_skb_pull_data(skb, need) < 0)
+			return BPF_DROP;
+		data_end = (void *)(long)skb->data_end;
+		data = (void *)(long)skb->data;
+	}
 
 	struct ethhdr *ether = data;
 	if (data + sizeof(*ether) > data_end) {
@@ -380,9 +399,6 @@ int handle_egress(struct __sk_buff *skb)
 	if (ether->h_proto == 0xdd86) {  // htons(ETH_P_IPV6) -> 0x086ddU
 		data += sizeof(*ether);
 		struct ipv6hdr *ip = data;
-		struct tcphdr *l4_tcp_hdr = data + sizeof(struct ipv6hdr);
-		struct udphdr *l4_udp_hdr = data + sizeof(struct ipv6hdr);
-		struct sctphdr *l4_sctp_hdr = data + sizeof(struct ipv6hdr);
 
 		if (data + sizeof(*ip) > data_end) {
 			return BPF_OK;
@@ -392,49 +408,24 @@ int handle_egress(struct __sk_buff *skb)
 			return BPF_OK;
 		}
 
-		//ICMPv6 - Neighbor Discovery Packets
-        if (ip->nexthdr == 58) {
-        	return BPF_OK;
-        }
+		struct ipv6_l4_info l4 = {};
+		parse_ipv6_l4(skb, ip, &l4);
+		if (l4.protocol == NPA_IPPROTO_ICMPV6) {
+			return BPF_OK;
+		}
+		__u8 l4_proto = l4.protocol;
+		l4_src_port = l4.src_port;
+		l4_dst_port = l4.dst_port;
+		is_tcp_syn = ipv6_l4_is_tcp_syn(&l4);
 
-		// MLD is ICMPv6 carried behind a Hop-by-Hop (Router Alert) header
-		if (ip->nexthdr == 0) {
-			struct ipv6_opt_hdr *hbh = data + sizeof(*ip);
-			if ((void *)(hbh + 1) <= data_end && hbh->nexthdr == 58) {
+		// The ingress program's RST for a denied SYN passes unevaluated, so it
+		// reaches the client even when the pod's egress denies everything.
+		if (l4_proto == IPPROTO_TCP && (l4.tcp_flags & TCP_FLAG_RST)) {
+			if (is_pending_reset_v6(skb, &ip->saddr, &ip->daddr,
+						bpf_htons(l4_src_port), bpf_htons(l4_dst_port))) {
 				return BPF_OK;
 			}
-		}
-   
-		switch (ip->nexthdr) {
-			case IPPROTO_TCP:
-				if (data + sizeof(*ip) + sizeof(*l4_tcp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_tcp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_tcp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->dest) & 0xFF00) >> 8));
-				// The ingress program's RST for a denied SYN passes
-				// unevaluated, so it reaches the client even when the pod's
-				// egress denies everything.
-				if (l4_tcp_hdr->rst &&
-				    is_pending_reset_v6(skb, &ip->saddr, &ip->daddr, l4_tcp_hdr->source, l4_tcp_hdr->dest)) {
-					return BPF_OK;
-				}
-				is_tcp_rst = l4_tcp_hdr->rst;
-				break;
-			case IPPROTO_UDP:
-				if (data + sizeof(*ip) + sizeof(*l4_udp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_udp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_udp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->dest) & 0xFF00) >> 8));
-				break;
-			case IPPROTO_SCTP:
-				if (data + sizeof(*ip) + sizeof(*l4_sctp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_sctp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_sctp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->dest) & 0xFF00) >> 8));
-				break;
+			is_tcp_rst = true;
 		}
 
 		trie_key.prefix_len = 128;
@@ -449,7 +440,7 @@ int handle_egress(struct __sk_buff *skb)
 		flow_key.daddr = ip->daddr;
 		flow_key.src_port = l4_src_port;
 		flow_key.dest_port = l4_dst_port;
-		flow_key.protocol = ip->nexthdr;
+		flow_key.protocol = l4_proto;
 		flow_key.owner_addr = ip->saddr;
 		// ifindex scopes conntrack entries to this pod's veth, preventing cross-pod poisoning
 		flow_key.ifindex = skb->ifindex;
@@ -507,13 +498,15 @@ int handle_egress(struct __sk_buff *skb)
 		reverse_flow_key.daddr = ip->saddr;
 		reverse_flow_key.src_port = l4_dst_port;
 		reverse_flow_key.dest_port = l4_src_port;
-		reverse_flow_key.protocol = ip->nexthdr;
+		reverse_flow_key.protocol = l4_proto;
 		reverse_flow_key.owner_addr = ip->saddr;
 		reverse_flow_key.ifindex = skb->ifindex; // same veth for both directions in TC
 			
 		//Check if it's a response packet
 		reverse_flow_val = (struct conntrack_value *)bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key);
-		if (reverse_flow_val != NULL) {
+		// A SYN without ACK opens a connection, so it is evaluated even when its
+		// reversed tuple is an allowed flow: the key has no direction or TCP state.
+		if (reverse_flow_val != NULL && !is_tcp_syn) {
 			// Stored in place through the map value pointer, as above.
 			reverse_flow_val->last_seen = bpf_ktime_get_ns();
 			return BPF_OK;

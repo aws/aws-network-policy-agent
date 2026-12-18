@@ -22,6 +22,8 @@
 # NP_CONTROLLER_ENDPOINT_CHUNK_SIZE: Optional, defaults to 2 when the above is true.
 #   The controller packs at most this many pods, ingress rules or egress rules into one
 #   endpoint object. Its own default is 200, so at test scale nothing ever slices.
+# NP_CONTROLLER_IMAGE / NP_CONTROLLER_TAG: Optional, controller image for the above.
+#   Default is the controller chart's pinned image.
 # AWS_EKS_NODEAGENT: Optional
 # AWS_CNI_IMAGE: Optional
 # AWS_CNI_IMAGE_INIT: Optional
@@ -50,9 +52,10 @@ source "${DIR}/lib/tests.sh"
 : "${RUN_UPGRADE_TESTS:="true"}"
 : "${K8S_VERSION:=""}"
 : "${TEST_IMAGE_REGISTRY:="registry.k8s.io"}"
-: "${PROD_IMAGE_REGISTRY:=""}"
 : "${DEPLOY_NETWORK_POLICY_CONTROLLER_ON_DATAPLANE:="false"}"
 : "${NP_CONTROLLER_ENDPOINT_CHUNK_SIZE:=""}"
+: "${NP_CONTROLLER_IMAGE:=""}"
+: "${NP_CONTROLLER_TAG:=""}"
 
 if [[ $DEPLOY_NETWORK_POLICY_CONTROLLER_ON_DATAPLANE == "true" && -z $NP_CONTROLLER_ENDPOINT_CHUNK_SIZE ]]; then
     NP_CONTROLLER_ENDPOINT_CHUNK_SIZE=2
@@ -106,7 +109,7 @@ fi
 
 if [[ $DEPLOY_NETWORK_POLICY_CONTROLLER_ON_DATAPLANE == "true" ]]; then
     echo "Replacing the control-plane controller with a dataplane one, endpoint chunk size $NP_CONTROLLER_ENDPOINT_CHUNK_SIZE"
-    make deploy-network-policy-controller-on-dataplane NP_CONTROLLER_IMAGE=$PROD_IMAGE_REGISTRY NP_CONTROLLER_ENDPOINT_CHUNK_SIZE=$NP_CONTROLLER_ENDPOINT_CHUNK_SIZE
+    make deploy-network-policy-controller-on-dataplane NP_CONTROLLER_IMAGE="$NP_CONTROLLER_IMAGE" NP_CONTROLLER_TAG="$NP_CONTROLLER_TAG" NP_CONTROLLER_ENDPOINT_CHUNK_SIZE="$NP_CONTROLLER_ENDPOINT_CHUNK_SIZE"
     verify_endpoint_chunk_size "$NP_CONTROLLER_ENDPOINT_CHUNK_SIZE"
 fi
 

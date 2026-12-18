@@ -92,6 +92,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.build.outputs.image_uri }}
+      controller-image: ${{ steps.controller.outputs.image }}
+      controller-tag: ${{ steps.controller.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -108,6 +110,31 @@ jobs:
         uses: ./.github/actions/build-and-push-image
         with:
           aws-region: ${{ env.REGION }}
+
+      # Track the newest EKS controller build rather than the chart pin, so the
+      # suite exercises what EKS ships. Set the NP_CONTROLLER_TAG repository
+      # variable to pin one.
+      - name: Resolve network policy controller image
+        id: controller
+        env:
+          PINNED_TAG: ${{ vars.NP_CONTROLLER_TAG }}
+        run: |
+          set -o pipefail
+          REPO="602401143452.dkr.ecr.$REGION.amazonaws.com/eks/amazon-network-policy-controller-k8s"
+          TAG=$PINNED_TAG
+          if [[ -z $TAG ]]; then
+            # Bare vX.Y.Z-eksbuild.N tags are the multi-arch manifests.
+            TAG=$(aws ecr list-images --registry-id 602401143452 \
+              --repository-name eks/amazon-network-policy-controller-k8s --region "$REGION" \
+              --filter tagStatus=TAGGED --query 'imageIds[].imageTag' --output text | tr '\t' '\n' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-eksbuild\.[0-9]+$' | sort -V | tail -1)
+          fi
+          if [[ -z $TAG ]]; then
+            echo "::error::no controller release tag found in $REPO"; exit 1
+          fi
+          echo "Using controller $REPO:$TAG"
+          echo "image=$REPO" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   # One leg per IP family. Each leg creates its own cluster, runs the full
   # suite set, and posts a family-labeled results comment. fail-fast: false so
@@ -174,7 +201,11 @@ jobs:
           # and exercise policies spread across several PolicyEndpoint objects.
           DEPLOY_NETWORK_POLICY_CONTROLLER_ON_DATAPLANE: "true"
           NP_CONTROLLER_ENDPOINT_CHUNK_SIZE: "2"
-          PROD_IMAGE_REGISTRY: ${{ secrets.PROD_IMAGE_REGISTRY }}
+          NP_CONTROLLER_IMAGE: ${{ needs.build-image.outputs.controller-image }}
+          NP_CONTROLLER_TAG: ${{ needs.build-image.outputs.controller-tag }}
+          # Same repository under the old name, for PR heads whose
+          # run-cyclonus-tests.sh predates this change. Drop once they rebase.
+          PROD_IMAGE_REGISTRY: ${{ needs.build-image.outputs.controller-image }}
         run: SKIP_ADDON_INSTALLATION=true ./scripts/run-cyclonus-tests.sh
 
       - name: Post results
@@ -197,6 +228,7 @@ jobs:
                 `- **Commit:** \`${{ needs.check-trigger.outputs.pr-sha }}\``,
                 `- **K8s Version:** ${{ steps.create.outputs.k8s-version }}`,
                 `- **Image:** \`${{ needs.build-image.outputs.image }}\``,
+                `- **Controller:** \`${{ needs.build-image.outputs.controller-image }}:${{ needs.build-image.outputs.controller-tag }}\``,
                 `- **Suites:** ${suites}`,
                 `- **[Full logs](${runUrl})**`
               ].join('\n')
