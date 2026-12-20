@@ -3,6 +3,7 @@ package clihelper
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 	"unsafe"
@@ -38,9 +39,18 @@ func formatLastSeen(lastSeen, now uint64) string {
 // Show - Displays all loaded AWS BPF Programs and their associated maps
 func Show() error {
 
-	bpfSDKclient := goelf.New(goelf.Config{NamespacedMaps: utils.NamespacedBPFMaps})
-	bpfState, err := bpfSDKclient.GetAllBpfProgramsAndMaps()
+	bpfSDKclient, err := goelf.New(goelf.Config{
+		NamespacedMaps:  utils.NamespacedBPFMaps,
+		GlobalMaps:      utils.GlobalBPFMaps,
+		GlobalPinPrefix: utils.GLOBAL_PIN_PREFIX,
+	})
 	if err != nil {
+		return err
+	}
+	bpfState, err := bpfSDKclient.GetAllBpfProgramsAndMaps()
+	if errors.Is(err, goelf.ErrPartialRecovery) {
+		fmt.Fprintf(os.Stderr, "warning: some pins could not be read, output is incomplete: %v\n", err)
+	} else if err != nil {
 		return err
 	}
 

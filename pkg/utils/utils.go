@@ -60,6 +60,20 @@ var NamespacedBPFMaps = []string{
 	TC_EGRESS_POD_STATE_MAP,
 }
 
+// GLOBAL_PIN_PREFIX is the pin prefix of node-wide maps: <prefix>_<mapName>.
+const GLOBAL_PIN_PREFIX = "global"
+
+// GlobalBPFMaps lists the node-wide BPF map names, pinned once per node rather
+// than per pod. The SDK recovers and classifies maps by this list, so any new
+// global map added in the eBPF C programs must be added here.
+var GlobalBPFMaps = []string{
+	"aws_conntrack_map",
+	"policy_events",
+	"aws_tc_config",
+	"aws_tcp_reset_pending",
+	"policy_events_drop_count_map",
+}
+
 func log() logger.Logger {
 	return logger.Get()
 }
