@@ -599,3 +599,82 @@ func TestEnforceNpToPod_ClusterDeriveFailure_KeepsDerivedNamespaceState(t *testi
 	assert.Equal(t, ebpf.DEFAULT_ALLOW, mockBpfClient.IngressCpPodStateByIdentifier[cpKey])
 	assert.Equal(t, ebpf.DEFAULT_ALLOW, mockBpfClient.EgressCpPodStateByIdentifier[cpKey])
 }
+
+// A CNI ADD that lands before the index is seeded, or while the seed is still running, must
+// take the mode default instead of deriving rules from a partial index. Once the seed is done
+// the same ADD programs the full rule set.
+func TestEnforceNpToPod_DuringIndexSeed(t *testing.T) {
+	for _, mode := range []struct {
+		name  string
+		value string
+		state int
+	}{
+		{"standard", "standard", ebpf.DEFAULT_ALLOW},
+		{"strict", "strict", ebpf.DEFAULT_DENY},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, policyk8sawsv1.AddToScheme(scheme))
+			var pes []client.Object
+			for _, n := range []string{"np-1", "np-2"} {
+				pes = append(pes, &policyk8sawsv1.PolicyEndpoint{
+					ObjectMeta: metav1.ObjectMeta{Name: n + "-abcde", Namespace: "default"},
+					Spec: policyk8sawsv1.PolicyEndpointSpec{
+						PolicyRef: policyk8sawsv1.PolicyReference{Name: n, Namespace: "default"},
+						PodSelectorEndpoints: []policyk8sawsv1.PodEndpoint{
+							{Name: "nginx-old123", Namespace: "default", PodIP: "10.0.0.5", HostIP: "10.0.0.1"},
+						},
+						Egress: []policyk8sawsv1.EndpointInfo{{CIDR: policyk8sawsv1.NetworkAddress("10.1." + n[3:] + ".0/24")}},
+					},
+				})
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pes...).
+				WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, o ...client.ListOption) error {
+					select {
+					case <-entered:
+					default:
+						close(entered)
+						<-release
+					}
+					return c.List(ctx, l, o...)
+				}}).Build()
+			mockBpfClient := &ebpf.MockBpfClient{AttachFirstPodInPodIdentifier: true, NetworkPolicyMode: mode.value}
+			reconciler := controllers.NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", mockBpfClient)
+			s := &server{
+				policyReconciler:        reconciler,
+				clusterPolicyReconciler: controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient),
+			}
+			add := func(pod string) {
+				resp, err := s.EnforceNpToPod(context.Background(), &rpc.EnforceNpRequest{
+					K8S_POD_NAME: pod, K8S_POD_NAMESPACE: "default", NETWORK_POLICY_MODE: mode.value, InterfaceCount: 1})
+				require.NoError(t, err)
+				require.True(t, resp.Success)
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := reconciler.Reconcile(context.Background(), controllers.EndpointRequest{
+					Endpoint: types.NamespacedName{Name: "np-1-abcde", Namespace: "default"}, Parent: "np-1"})
+				done <- err
+			}()
+			<-entered
+			add("nginx-new111")
+			nsKey := ebpf.PodStateKey{PodIdentifier: "nginx@default", MapKey: ebpf.POD_STATE_MAP_KEY}
+			assert.NotContains(t, mockBpfClient.CallLog, "UpdateEbpfMaps", "no rules are derived while the seed runs")
+			assert.Equal(t, mode.state, mockBpfClient.IngressPodStateByIdentifier[nsKey])
+			assert.Equal(t, mode.state, mockBpfClient.EgressPodStateByIdentifier[nsKey])
+
+			close(release)
+			require.NoError(t, <-done)
+			mockBpfClient.Reset()
+			add("nginx-new222")
+			assert.Contains(t, mockBpfClient.CallLog, "UpdateEbpfMaps")
+			var cidrs []string
+			for _, r := range mockBpfClient.LastEgressRules {
+				cidrs = append(cidrs, string(r.IPCidr))
+			}
+			assert.ElementsMatch(t, []string{"10.1.1.0/24", "10.1.2.0/24"}, cidrs, "after the seed the ADD gets every policy's rules")
+		})
+	}
+}

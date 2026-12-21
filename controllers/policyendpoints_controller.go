@@ -24,6 +24,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	policyk8sawsv1 "github.com/aws/aws-network-policy-agent/api/v1alpha1"
@@ -137,8 +138,9 @@ type PolicyEndpointsReconciler struct {
 	// time is observed at most once
 	lastObservedTriggerTimes sync.Map
 	// indexSeeded is set once the first reconcile has built podIdentifierToPolicyEndpointMap
-	// from every PolicyEndpoint in the cache. Guarded by indexSeedMutex.
-	indexSeeded    bool
+	// from every PolicyEndpoint in the cache. The seed runs under indexSeedMutex; the CNI path
+	// reads the flag without it.
+	indexSeeded    atomic.Bool
 	indexSeedMutex sync.Mutex
 	// Maps pod Identifier to list of PolicyEndpoint resources ([]utils.PolicyEndpointRef)
 	podIdentifierToPolicyEndpointMap sync.Map
@@ -191,7 +193,7 @@ func (r *PolicyEndpointsReconciler) reconcile(ctx context.Context, req EndpointR
 func (r *PolicyEndpointsReconciler) seedPodIdentifierIndex(ctx context.Context) error {
 	r.indexSeedMutex.Lock()
 	defer r.indexSeedMutex.Unlock()
-	if r.indexSeeded {
+	if r.indexSeeded.Load() {
 		return nil
 	}
 	list := &policyk8sawsv1.PolicyEndpointList{}
@@ -223,7 +225,7 @@ func (r *PolicyEndpointsReconciler) seedPodIdentifierIndex(ctx context.Context) 
 				slices.Collect(maps.Keys(selected)))
 		}
 	}
-	r.indexSeeded = true
+	r.indexSeeded.Store(true)
 	return nil
 }
 
@@ -1058,6 +1060,9 @@ func (r *PolicyEndpointsReconciler) DeriveFireWallRulesPerPodIdentifier(podIdent
 }
 
 func (r *PolicyEndpointsReconciler) ArePoliciesAvailableInLocalCache(podIdentifier string) bool {
+	if !r.indexSeeded.Load() {
+		return false
+	}
 	if policyEndpointList, ok := r.podIdentifierToPolicyEndpointMap.Load(podIdentifier); ok {
 		if len(policyEndpointList.([]utils.PolicyEndpointRef)) > 0 {
 			log().Infof("Active policies available against podIdentifier %s", podIdentifier)

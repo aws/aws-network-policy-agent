@@ -16,6 +16,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1418,47 +1419,52 @@ func TestDeriveDefaultPodIsolation(t *testing.T) {
 }
 
 func TestArePoliciesAvailableInLocalCache(t *testing.T) {
-	type want struct {
-		activePoliciesAvailable bool
-	}
-
 	tests := []struct {
 		name               string
 		podIdentifier      string
 		policyEndpointName []string
-		want               want
+		seeded             bool
+		want               bool
 	}{
-		{
-			name:               "Active policies present against the PodIdentifier",
-			podIdentifier:      "foo-bar",
-			policyEndpointName: []string{"foo", "bar"},
-			want: want{
-				activePoliciesAvailable: true,
-			},
-		},
-
-		{
-			name:          "No Active policies present against the PodIdentifier",
-			podIdentifier: "foo-bar",
-			want: want{
-				activePoliciesAvailable: false,
-			},
-		},
+		{name: "Active policies present against the PodIdentifier", podIdentifier: "foo-bar",
+			policyEndpointName: []string{"foo", "bar"}, seeded: true, want: true},
+		{name: "No Active policies present against the PodIdentifier", podIdentifier: "foo-bar", seeded: true},
+		{name: "Index partly filled before the seed has finished", podIdentifier: "foo-bar",
+			policyEndpointName: []string{"foo"}},
 	}
 
 	for _, tt := range tests {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		mockClient := mock_client.NewMockClient(ctrl)
-		policyEndpointReconciler := NewPolicyEndpointsReconciler(mockClient, "", nil)
-		policyEndpointReconciler.podIdentifierToPolicyEndpointMap.Store(tt.podIdentifier, refsOf("np", tt.policyEndpointName...))
-
 		t.Run(tt.name, func(t *testing.T) {
-			activePoliciesAvailable := policyEndpointReconciler.ArePoliciesAvailableInLocalCache(tt.podIdentifier)
-			assert.Equal(t, tt.want.activePoliciesAvailable, activePoliciesAvailable)
+			policyEndpointReconciler := NewPolicyEndpointsReconciler(nil, "", nil)
+			policyEndpointReconciler.podIdentifierToPolicyEndpointMap.Store(tt.podIdentifier, refsOf("np", tt.policyEndpointName...))
+			policyEndpointReconciler.indexSeeded.Store(tt.seeded)
+			assert.Equal(t, tt.want, policyEndpointReconciler.ArePoliciesAvailableInLocalCache(tt.podIdentifier))
 		})
 	}
+}
+
+// The CNI path must see no policies until the seed has published the whole index, and the full
+// set afterwards, whether the seed succeeded on the first try or after a failed List.
+func TestArePoliciesAvailable_FollowsSeed(t *testing.T) {
+	fx := newPEFixture(t)
+	fx.setSlices(
+		sliceSpec{name: "np-1-aaaaa", parent: "np-1", pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("10.0.1.0/24")}},
+		sliceSpec{name: "np-2-aaaaa", parent: "np-2", pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("10.0.2.0/24")}},
+	)
+	id := identifierOf("web-aaa")
+	assert.False(t, fx.r.ArePoliciesAvailableInLocalCache(id), "before the first reconcile")
+
+	fx.listErr = errors.New("cache not ready")
+	require.Error(t, fx.reconcileEvent("np-1-aaaaa"))
+	assert.False(t, fx.r.ArePoliciesAvailableInLocalCache(id), "after a failed seed")
+	assert.Empty(t, fx.bpf.IngressByIdentifier, "a failed seed writes nothing")
+
+	fx.listErr = nil
+	require.NoError(t, fx.reconcileEvent("np-1-aaaaa"))
+	assert.True(t, fx.r.ArePoliciesAvailableInLocalCache(id), "after the seed")
+	ingress, _, _, _, err := fx.r.DeriveFireWallRulesPerPodIdentifier(id, fixtureNamespace)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"10.0.1.0/24", "10.0.2.0/24"}, cidrsOf(ingress))
 }
 
 func TestDeriveFireWallRulesPerPodIdentifier(t *testing.T) {
@@ -2422,4 +2428,38 @@ func TestPolicyEndpointReconcile_IgnoresPodsOutsideItsNamespace(t *testing.T) {
 			assertUnchanged("after its own policy reconciled again")
 		})
 	}
+}
+
+// A reader on the CNI path that polls while the seed fills the index must never see a pod
+// with fewer policies than the cache holds. Run under -race.
+func TestArePoliciesAvailable_NeverPartialWhileSeeding(t *testing.T) {
+	const policies = 2000
+	specs := make([]sliceSpec, policies)
+	for i := range specs {
+		parent := fmt.Sprintf("np-%04d", i)
+		specs[i] = sliceSpec{name: parent + "-aaaaa", parent: parent,
+			pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("10.0.0.0/24")}}
+	}
+	fx := newPEFixture(t)
+	fx.setSlices(specs...)
+	id := identifierOf("web-aaa")
+
+	done := make(chan error, 1)
+	go func() { done <- fx.reconcileEvent(specs[0].name) }()
+	partial := 0
+	for finished := false; !finished; {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			finished = true
+		default:
+		}
+		if fx.r.ArePoliciesAvailableInLocalCache(id) {
+			if refs := fx.identifierRefs(id); len(refs) != policies {
+				partial++
+			}
+		}
+	}
+	assert.Zero(t, partial, "reads saw a partly filled index")
+	assert.Len(t, fx.identifierRefs(id), policies)
 }
