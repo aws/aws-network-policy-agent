@@ -3236,3 +3236,16 @@ func TestRetryAfterRollbackReplacesFilterKernel(t *testing.T) {
 		"each hook must run the retry's program")
 	assert.Zero(t, watcher.detaches)
 }
+
+// The mock rejects map writes for an identifier no pod has attached to, as the real client does.
+func TestMockBpfClient_MapWritesNeedAContext(t *testing.T) {
+	m := &MockBpfClient{}
+	assert.ErrorContains(t, m.UpdateEbpfMaps("web@ns", nil, nil), "no bpf context registered")
+	assert.ErrorContains(t, m.UpdateClusterPolicyEbpfMaps("web@ns", nil, nil), "no bpf context registered")
+	assert.ErrorContains(t, m.UpdatePodStateEbpfMaps("web@ns", POD_STATE_MAP_KEY, DEFAULT_ALLOW, true, true), "no bpf context registered")
+	assert.ErrorContains(t, m.CreatePodStateEbpfEntryIfNotExists("web@ns", POD_STATE_MAP_KEY, DEFAULT_ALLOW), "no bpf context registered")
+
+	m.AttachIdentifier("web@ns")
+	assert.NoError(t, m.UpdateEbpfMaps("web@ns", nil, nil))
+	assert.NoError(t, (&MockBpfClient{AllIdentifiersHaveBPFContext: true}).UpdateEbpfMaps("web@ns", nil, nil))
+}

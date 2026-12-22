@@ -70,9 +70,9 @@ type MockBpfClient struct {
 	// every map write for them fails, as with the real client.
 	PodIdentifiersWithoutBPFContext map[string]bool
 
-	// podIdentifiers with an attached pod. HasBPFContext reports true only for these, as the
-	// real client registers a context on attach; set AllIdentifiersHaveBPFContext to report it
-	// for every identifier instead.
+	// podIdentifiers with an attached pod. HasBPFContext reports true, and map writes succeed,
+	// only for these, as the real client registers a context on attach; set
+	// AllIdentifiersHaveBPFContext to treat every identifier as attached instead.
 	attachedIdentifiers          map[string]bool
 	AllIdentifiersHaveBPFContext bool
 
@@ -476,10 +476,10 @@ func (m *MockBpfClient) recordPodState(podIdentifier string, key int, state int)
 	}
 }
 
-// contextErr fails a map write for an identifier whose probes are detached, as the real
-// client's context lookup does.
+// contextErr fails a map write for an identifier with no context, detached or never attached,
+// as the real client's context lookup does.
 func (m *MockBpfClient) contextErr(podIdentifier string) error {
-	if m.PodIdentifiersWithoutBPFContext[podIdentifier] {
+	if m.PodIdentifiersWithoutBPFContext[podIdentifier] || !(m.AllIdentifiersHaveBPFContext || m.attachedIdentifiers[podIdentifier]) {
 		return fmt.Errorf("no bpf context registered for pod %s", podIdentifier)
 	}
 	return nil

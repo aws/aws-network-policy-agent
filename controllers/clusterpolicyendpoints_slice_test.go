@@ -1600,6 +1600,7 @@ func TestClusterPolicySlices_MapReclamation(t *testing.T) {
 	// it must never overwrite a verdict the namespaced reconciler already programmed.
 	t.Run("seeding the namespaced default does not overwrite an existing verdict", func(t *testing.T) {
 		fx := newCPEFixture(t)
+		fx.bpf.AttachIdentifier(nginx)
 		require.NoError(t, fx.bpf.UpdatePodStateEbpfMaps(nginx,
 			ebpf.POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, true, true))
 

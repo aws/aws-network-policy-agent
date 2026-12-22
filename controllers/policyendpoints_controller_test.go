@@ -1769,6 +1769,7 @@ func runFailClosedTable(t *testing.T, tests []failClosedTestCase, invoke func(mo
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mock := &ebpf.MockBpfClient{
+				AllIdentifiersHaveBPFContext:          true,
 				UpdatePodStateEbpfMapsErr:             tt.podStateErr,
 				CreatePodStateEbpfEntryIfNotExistsErr: tt.createEntryErr,
 			}
@@ -1832,7 +1833,7 @@ func TestUpdateeBPFMaps_FailClosed(t *testing.T) {
 	// Asymmetric states (ingress-only NP): two separate UpdatePodStateEbpfMaps calls, after the
 	// rule refresh.
 	t.Run("asymmetric states use two pod-state calls", func(t *testing.T) {
-		mock := &ebpf.MockBpfClient{}
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true}
 		r := &PolicyEndpointsReconciler{ebpfClient: mock}
 		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.POLICIES_APPLIED, ebpf.DEFAULT_ALLOW)
 		assert.NoError(t, err)
@@ -1847,7 +1848,7 @@ func TestUpdateeBPFMaps_FailClosed(t *testing.T) {
 	// meant to be enforced is pinned to POLICIES_APPLIED so lookup misses deny until the
 	// requeue succeeds; the direction without rules is not written.
 	t.Run("rule-map failure pins only the enforced direction", func(t *testing.T) {
-		mock := &ebpf.MockBpfClient{UpdateEbpfMapsErr: ruleMapErr}
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true, UpdateEbpfMapsErr: ruleMapErr}
 		r := &PolicyEndpointsReconciler{ebpfClient: mock}
 		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.DEFAULT_ALLOW, ebpf.POLICIES_APPLIED)
 		assert.ErrorIs(t, err, ruleMapErr)
@@ -1860,7 +1861,7 @@ func TestUpdateeBPFMaps_FailClosed(t *testing.T) {
 	// No direction to pin, but the cluster-policy key is still seeded so a pod whose programs
 	// this reconcile attached is not left dropping everything as ERROR_TIER.
 	t.Run("rule-map failure with no enforced direction writes no pod_state", func(t *testing.T) {
-		mock := &ebpf.MockBpfClient{UpdateEbpfMapsErr: ruleMapErr}
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true, UpdateEbpfMapsErr: ruleMapErr}
 		r := &PolicyEndpointsReconciler{ebpfClient: mock}
 		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.DEFAULT_ALLOW, ebpf.DEFAULT_ALLOW)
 		assert.ErrorIs(t, err, ruleMapErr)
@@ -1869,7 +1870,7 @@ func TestUpdateeBPFMaps_FailClosed(t *testing.T) {
 
 	t.Run("pin failure is joined with the refresh error", func(t *testing.T) {
 		pinErr := errors.New("pin failed")
-		mock := &ebpf.MockBpfClient{UpdateEbpfMapsErr: ruleMapErr, UpdatePodStateEbpfMapsErr: pinErr}
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true, UpdateEbpfMapsErr: ruleMapErr, UpdatePodStateEbpfMapsErr: pinErr}
 		r := &PolicyEndpointsReconciler{ebpfClient: mock}
 		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.POLICIES_APPLIED, ebpf.POLICIES_APPLIED)
 		assert.ErrorIs(t, err, ruleMapErr)
@@ -1878,7 +1879,7 @@ func TestUpdateeBPFMaps_FailClosed(t *testing.T) {
 
 	t.Run("cluster-key seed failure on the pin path is joined with the refresh error", func(t *testing.T) {
 		seedErr := errors.New("seed failed")
-		mock := &ebpf.MockBpfClient{UpdateEbpfMapsErr: ruleMapErr, CreatePodStateEbpfEntryIfNotExistsErr: seedErr}
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true, UpdateEbpfMapsErr: ruleMapErr, CreatePodStateEbpfEntryIfNotExistsErr: seedErr}
 		r := &PolicyEndpointsReconciler{ebpfClient: mock}
 		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.POLICIES_APPLIED, ebpf.POLICIES_APPLIED)
 		assert.ErrorIs(t, err, ruleMapErr)
@@ -1930,7 +1931,7 @@ func TestUpdateClusterPolicyBPFMaps_FailClosed(t *testing.T) {
 
 	// Asymmetric states (ingress-only Admin CNP): two separate UpdatePodStateEbpfMaps calls.
 	t.Run("asymmetric states use two cp pod-state calls", func(t *testing.T) {
-		mock := &ebpf.MockBpfClient{}
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true}
 		r := &ClusterPolicyEndpointsReconciler{ebpfClient: mock}
 		ingressRules := []fwrp.EbpfFirewallRules{{IPCidr: "192.168.1.0/24"}}
 		err := r.updateClusterPolicyBPFMaps("test-pod-id", ingressRules, nil)

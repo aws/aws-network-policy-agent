@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 )
 
 // histSampleCount reads the cumulative sample count of a package-level
@@ -237,4 +239,71 @@ func TestReconcile_DepartingSliceForgetsItsTriggerTime(t *testing.T) {
 
 	require.NoError(t, fx.reconcileUnder("np-1-aaaaa", "beta"))
 	assert.Equal(t, uint64(1), histSampleCount(t, policyProgrammingLatency)-before, "a resync does not re-observe")
+}
+
+// inlineQueue runs an identifier's pass inside Add, as a worker idle when stage 1 queues it might.
+type inlineQueue struct {
+	priorityqueue.PriorityQueue[string]
+	program func(context.Context, string) error
+}
+
+func (q inlineQueue) Add(podIdentifier string) { _ = q.program(context.TODO(), podIdentifier) }
+
+// Stage 1 tracks a change before it queues the identifiers, so a pass that runs at once still
+// lands it and takes its samples.
+func TestReconcile_ChangeIsTrackedBeforeItsIdentifiersAreQueued(t *testing.T) {
+	web := identifierOf("web-aaa")
+	t.Run("network policy", func(t *testing.T) {
+		fx := newPEFixture(t)
+		fx.r.programQueue = inlineQueue{fx.r.programQueue, fx.r.programIdentifier}
+		fx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
+			pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("192.168.90.1/32")}})
+		pe := fx.store["np-1-aaaaa"]
+		pe.Annotations = triggerAnnotations(time.Now().Format(time.RFC3339Nano))
+		fx.store["np-1-aaaaa"] = pe
+		e2e, setup := histSampleCount(t, policyProgrammingLatency), setupSampleCount(t, "np-1-aaaaa")
+
+		require.NoError(t, fx.r.reconcile(context.TODO(), fx.request("np-1-aaaaa", "np-1")))
+		require.Equal(t, []string{"192.168.90.1/32"}, fx.ingressCIDRs(web), "the pass ran inside Add")
+		assert.Equal(t, uint64(1), histSampleCount(t, policyProgrammingLatency)-e2e, "E2E sample")
+		assert.Equal(t, uint64(1), setupSampleCount(t, "np-1-aaaaa")-setup, "setup sample")
+		assert.Empty(t, fx.r.programmingLatency.pending)
+	})
+
+	t.Run("cluster network policy", func(t *testing.T) {
+		fx := newCPEFixture(t)
+		fx.r.programQueue = inlineQueue{fx.r.programQueue, fx.r.programIdentifier}
+		fx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1",
+			pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{deny("192.168.90.1/32")}})
+		cpe := fx.store["cnp-1-aaaaa"]
+		cpe.Annotations = triggerAnnotations(time.Now().Format(time.RFC3339Nano))
+		fx.store["cnp-1-aaaaa"] = cpe
+		e2e := histSampleCount(t, clusterPolicyProgrammingLatency)
+
+		require.NoError(t, fx.r.reconcile(context.TODO(), cpeRequest("cnp-1-aaaaa", "cnp-1")))
+		require.Equal(t, []string{"Deny 192.168.90.1/32"}, fx.clusterPolicyRules(web), "the pass ran inside Add")
+		assert.Equal(t, uint64(1), histSampleCount(t, clusterPolicyProgrammingLatency)-e2e, "E2E sample")
+		assert.Empty(t, fx.r.programmingLatency.pending)
+	})
+}
+
+// A deleted ClusterPolicyEndpoint forgets its consumed trigger time, so the entries do not
+// outlive the slices.
+func TestReconcileClusterPolicyEndpoint_DeletedSliceForgetsItsTriggerTime(t *testing.T) {
+	fx := newCPEFixture(t)
+	fx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1",
+		pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{deny("192.168.90.1/32")}})
+	cpe := fx.store["cnp-1-aaaaa"]
+	cpe.Annotations = triggerAnnotations(time.Now().UTC().Format(time.RFC3339Nano))
+	fx.store["cnp-1-aaaaa"] = cpe
+	req := cpeRequest("cnp-1-aaaaa", "cnp-1")
+
+	require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
+	_, tracked := fx.r.lastObservedTriggerTimes.Load(req)
+	require.True(t, tracked)
+
+	fx.deleteSlice("cnp-1-aaaaa")
+	require.NoError(t, fx.reconcileDeleted("cnp-1-aaaaa"))
+	_, tracked = fx.r.lastObservedTriggerTimes.Load(req)
+	assert.False(t, tracked)
 }

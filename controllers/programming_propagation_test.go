@@ -613,6 +613,25 @@ func TestProgramIdentifier_CreatingProgramsQueuesThePeerProgrammer(t *testing.T)
 		drainBoth(t, pfx, cfx)
 		assert.Equal(t, []string{"Deny 192.168.90.9/32"}, cfx.clusterPolicyRules(db), "the creating programmer's retry lands")
 	})
+
+	// The retries find the programs in place, so only the creating pass can queue the peer.
+	t.Run("the peer is queued even when another replica's attach fails", func(t *testing.T) {
+		pfx, cfx := linkedFixtures(t)
+		cfx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1", priority: 1,
+			pods: []podRef{remotePod("db-2", "10.1.2.12")}, ingress: []ruleRef{deny("192.168.90.9/32")}})
+		require.NoError(t, cfx.reconcile("cnp-1-aaaaa"))
+
+		attachFailed := errors.New("attach failed")
+		pfx.bpf.AttacheBPFProbesErrFor = map[types.NamespacedName]error{{Name: "db-1", Namespace: fixtureNamespace}: attachFailed}
+		pfx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1", ingress: []ruleRef{allow("192.168.90.1/32")},
+			pods: []podRef{localPod("db-0", "10.1.1.10"), localPod("db-1", "10.1.1.11")}})
+		require.NoError(t, pfx.r.reconcile(context.TODO(), pfx.request("np-1-aaaaa", "np-1")))
+		require.ErrorIs(t, pfx.r.drainProgramming(context.TODO()), attachFailed)
+		require.ErrorIs(t, pfx.r.drainProgramming(context.TODO()), attachFailed)
+
+		require.NoError(t, cfx.r.drainProgramming(context.TODO()))
+		assert.Equal(t, []string{"Deny 192.168.90.9/32"}, cfx.clusterPolicyRules(db))
+	})
 }
 
 // A policy that selects an identifier only through replicas on other nodes still applies to the
@@ -753,5 +772,58 @@ func TestReconcileClusterPolicyEndpoint_RemoteOnlySelectionChangesReachTheLocalR
 		require.NoError(t, fx.r.drainProgramming(context.TODO()))
 		require.True(t, done)
 		assert.Equal(t, []string{"Deny 192.168.90.2/32"}, fx.clusterPolicyRules(db))
+	})
+}
+
+// afterContextCheck runs after once, right after the first HasBPFContext check for podIdentifier.
+type afterContextCheck struct {
+	*ebpf.MockBpfClient
+	podIdentifier string
+	after         func()
+	fired         bool
+}
+
+func (c *afterContextCheck) HasBPFContext(podIdentifier string) bool {
+	has := c.MockBpfClient.HasBPFContext(podIdentifier)
+	if podIdentifier == c.podIdentifier && !c.fired {
+		c.fired = true
+		c.after()
+	}
+	return has
+}
+
+// Stage 1 records a policy's refs before it checks whether an identifier it selects only on other
+// nodes has programs here, so a pass that creates them just after the check writes the policy.
+func TestReconcile_RefsAreRecordedBeforeTheProgramsCheck(t *testing.T) {
+	db := identifierOf("db-0")
+
+	t.Run("network policy", func(t *testing.T) {
+		fx := newPEFixture(t)
+		fx.setSlices(
+			sliceSpec{name: "np-1-aaaaa", parent: "np-1", pods: []podRef{remotePod("db-2", "10.1.2.12")}, ingress: []ruleRef{allow("192.168.90.1/32")}},
+			sliceSpec{name: "np-2-aaaaa", parent: "np-2", pods: []podRef{localPod("db-1", "10.1.1.11")}, ingress: []ruleRef{allow("192.168.90.2/32")}})
+		require.NoError(t, fx.r.reconcile(context.TODO(), fx.request("np-2-aaaaa", "np-2")))
+		fx.r.ebpfClient = &afterContextCheck{MockBpfClient: fx.bpf, podIdentifier: db, after: func() {
+			require.NoError(t, fx.r.drainProgramming(context.TODO()))
+		}}
+
+		require.NoError(t, fx.reconcile("np-1-aaaaa"))
+		require.True(t, fx.bpf.HasBPFContext(db), "np-2's pass created db's programs during np-1's reconcile")
+		assert.ElementsMatch(t, []string{"192.168.90.1/32", "192.168.90.2/32"}, fx.ingressCIDRs(db))
+	})
+
+	t.Run("cluster network policy", func(t *testing.T) {
+		fx := newCPEFixture(t)
+		fx.setSlices(
+			sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1", priority: 1, pods: []podRef{remotePod("db-2", "10.1.2.12")}, ingress: []ruleRef{deny("192.168.90.1/32")}},
+			sliceSpec{name: "cnp-2-aaaaa", parent: "cnp-2", priority: 1, pods: []podRef{localPod("db-1", "10.1.1.11")}, ingress: []ruleRef{deny("192.168.90.2/32")}})
+		require.NoError(t, fx.r.reconcile(context.TODO(), cpeRequest("cnp-2-aaaaa", "cnp-2")))
+		fx.r.ebpfClient = &afterContextCheck{MockBpfClient: fx.bpf, podIdentifier: db, after: func() {
+			require.NoError(t, fx.r.drainProgramming(context.TODO()))
+		}}
+
+		require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
+		require.True(t, fx.bpf.HasBPFContext(db), "cnp-2's pass created db's programs during cnp-1's reconcile")
+		assert.ElementsMatch(t, []string{"Deny 192.168.90.1/32", "Deny 192.168.90.2/32"}, fx.clusterPolicyRules(db))
 	})
 }
