@@ -176,12 +176,12 @@ func (r *ClusterPolicyEndpointsReconciler) reconcileClusterNetworkPolicy(ctx con
 	if err != nil {
 		return nil, err
 	}
-	names := lo.Map(clusterPolicyEndpoints, func(cpe policyk8sawsv1.ClusterPolicyEndpoint, _ int) string { return cpe.Name })
+	refs := utils.ParentPolicyEndpointRefs(parentCNPName, lo.Map(clusterPolicyEndpoints, func(cpe policyk8sawsv1.ClusterPolicyEndpoint, _ int) string { return cpe.Name }))
 	selected, localPods := r.selectedPods(clusterPolicyEndpoints)
 
 	for podIdentifier := range selected {
 		utils.SetParentPolicyEndpoints(&r.podIdentifierToClusterPolicyEndpointMap, &r.podIdentifierToClusterPolicyEndpointMapMutex,
-			podIdentifier, parentCNPName, names)
+			podIdentifier, parentCNPName, refs)
 	}
 	stale := utils.DeriveStalePodIdentifiers(&r.clusterNetworkPolicyToPodIdentifierMap, parentCNPName, selected)
 	for _, podIdentifier := range stale {

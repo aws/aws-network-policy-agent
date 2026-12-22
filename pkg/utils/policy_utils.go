@@ -69,56 +69,67 @@ func deleteFromPodIdentifierMap(podIdentifierToPolicyEndpointMap *sync.Map, mute
 	}
 }
 
-// SetParentPolicyEndpoints makes parent's entries for podIdentifier exactly the given policy
-// endpoint names, leaving every other parent's entries alone. An empty list removes the parent's
-// entries, and the identifier's key once no parent has any.
+// ParentPolicyEndpointRefs returns parent's refs for the given policy endpoint names, sorted and
+// deduplicated, as SetParentPolicyEndpoints takes them.
+func ParentPolicyEndpointRefs(parent string, policyEndpointNames []string) []PolicyEndpointRef {
+	refs := make([]PolicyEndpointRef, 0, len(policyEndpointNames))
+	for _, name := range policyEndpointNames {
+		refs = append(refs, PolicyEndpointRef{Name: name, Parent: parent})
+	}
+	slices.SortFunc(refs, comparePolicyEndpointRefs)
+	return slices.Compact(refs)
+}
+
+// SetParentPolicyEndpoints makes parent's entries for podIdentifier exactly want, which must come
+// from ParentPolicyEndpointRefs, leaving every other parent's entries alone. An empty want removes
+// the parent's entries, and the identifier's key once no parent has any.
 //
 // The stored list is kept sorted, and this function and deleteFromPodIdentifierMap are its only
 // writers. It is replaced rather than modified in place because readers (the programming workers
 // and the CNI RPC path) load it without the mutex.
-func SetParentPolicyEndpoints(podIdentifierMap *sync.Map, mutex *sync.Mutex, podIdentifier, parent string, policyEndpointNames []string) {
+func SetParentPolicyEndpoints(podIdentifierMap *sync.Map, mutex *sync.Mutex, podIdentifier, parent string, want []PolicyEndpointRef) {
 	mutex.Lock()
 	defer mutex.Unlock()
-
-	want := make([]PolicyEndpointRef, 0, len(policyEndpointNames))
-	for _, name := range policyEndpointNames {
-		want = append(want, PolicyEndpointRef{Name: name, Parent: parent})
-	}
-	slices.SortFunc(want, comparePolicyEndpointRefs)
-	want = slices.Compact(want)
 
 	var current []PolicyEndpointRef
 	if currentSet, ok := podIdentifierMap.Load(podIdentifier); ok {
 		current = currentSet.([]PolicyEndpointRef)
 	}
-	var others, have []PolicyEndpointRef
-	for _, ref := range current {
-		if ref.Parent == parent {
-			have = append(have, ref)
-		} else {
-			others = append(others, ref)
-		}
-	}
-	if slices.Equal(have, want) {
+	if parentRefsEqual(current, parent, want) {
 		return
 	}
 
-	merged := make([]PolicyEndpointRef, 0, len(others)+len(want))
-	i, j := 0, 0
-	for i < len(others) && j < len(want) {
-		if comparePolicyEndpointRefs(others[i], want[j]) < 0 {
-			merged = append(merged, others[i])
-			i++
-		} else {
+	merged := make([]PolicyEndpointRef, 0, len(current)+len(want))
+	j := 0
+	for _, ref := range current {
+		if ref.Parent == parent {
+			continue
+		}
+		for j < len(want) && comparePolicyEndpointRefs(want[j], ref) < 0 {
 			merged = append(merged, want[j])
 			j++
 		}
+		merged = append(merged, ref)
 	}
-	merged = append(merged, others[i:]...)
 	merged = append(merged, want[j:]...)
 	if len(merged) == 0 {
 		podIdentifierMap.Delete(podIdentifier)
 		return
 	}
 	podIdentifierMap.Store(podIdentifier, merged)
+}
+
+// parentRefsEqual reports whether parent's entries in the sorted current are exactly want.
+func parentRefsEqual(current []PolicyEndpointRef, parent string, want []PolicyEndpointRef) bool {
+	j := 0
+	for _, ref := range current {
+		if ref.Parent != parent {
+			continue
+		}
+		if j == len(want) || ref != want[j] {
+			return false
+		}
+		j++
+	}
+	return j == len(want)
 }

@@ -144,7 +144,7 @@ func TestSetParentPolicyEndpoints(t *testing.T) {
 				m.Store(podIdentifier, tt.tracked)
 			}
 
-			SetParentPolicyEndpoints(&m, &mu, podIdentifier, tt.parent, tt.incoming)
+			SetParentPolicyEndpoints(&m, &mu, podIdentifier, tt.parent, ParentPolicyEndpointRefs(tt.parent, tt.incoming))
 
 			got, ok := m.Load(podIdentifier)
 			require.True(t, ok)
@@ -157,7 +157,7 @@ func TestSetParentPolicyEndpoints(t *testing.T) {
 		var mu sync.Mutex
 		m.Store(podIdentifier, []PolicyEndpointRef{ref("np-abcd", "np")})
 
-		SetParentPolicyEndpoints(&m, &mu, podIdentifier, "np", nil)
+		SetParentPolicyEndpoints(&m, &mu, podIdentifier, "np", ParentPolicyEndpointRefs("np", nil))
 
 		_, ok := m.Load(podIdentifier)
 		assert.False(t, ok)
@@ -169,10 +169,23 @@ func TestSetParentPolicyEndpoints(t *testing.T) {
 		tracked := []PolicyEndpointRef{ref("np-abcd", "np"), ref("other-np-xyz", "other-np")}
 		m.Store(podIdentifier, tracked)
 
-		SetParentPolicyEndpoints(&m, &mu, podIdentifier, "np", []string{"np-abcd"})
+		SetParentPolicyEndpoints(&m, &mu, podIdentifier, "np", ParentPolicyEndpointRefs("np", []string{"np-abcd"}))
 
 		got, _ := m.Load(podIdentifier)
 		assert.Same(t, &tracked[0], &got.([]PolicyEndpointRef)[0], "no new list is stored")
+	})
+
+	// Stage 1 calls this for every identifier a policy selects, so the unchanged path must not allocate.
+	t.Run("an unchanged set allocates nothing", func(t *testing.T) {
+		var m sync.Map
+		var mu sync.Mutex
+		m.Store(podIdentifier, []PolicyEndpointRef{ref("np-abcd", "np"), ref("np-efgh", "np"), ref("other-np-xyz", "other-np")})
+		refs := ParentPolicyEndpointRefs("np", []string{"np-efgh", "np-abcd"})
+
+		allocs := testing.AllocsPerRun(100, func() {
+			SetParentPolicyEndpoints(&m, &mu, podIdentifier, "np", refs)
+		})
+		assert.Zero(t, allocs)
 	})
 }
 

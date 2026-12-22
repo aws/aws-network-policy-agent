@@ -21,7 +21,7 @@ import (
 // setPEs and deleteParent drive the shared utils writers against r's pod identifier map.
 func setPEs(r *PolicyEndpointsReconciler, podIdentifier, parent string, parentPEList []string) {
 	utils.SetParentPolicyEndpoints(&r.podIdentifierToPolicyEndpointMap,
-		&r.podIdentifierToPolicyEndpointMapMutex, podIdentifier, parent, parentPEList)
+		&r.podIdentifierToPolicyEndpointMapMutex, podIdentifier, parent, utils.ParentPolicyEndpointRefs(parent, parentPEList))
 }
 
 func deleteParent(r *PolicyEndpointsReconciler, podIdentifier, parent string) {
@@ -212,11 +212,13 @@ func BenchmarkSetParentPolicyEndpoints(b *testing.B) {
 	for np := 0; np < 5; np++ {
 		setPEs(r, "bulk-6b8f9c7d4@npa-kwok", fmt.Sprintf("wide-peer-%d", np), slicesOf(np))
 	}
-	parent := slicesOf(2)
+	// A reconcile builds the policy's refs once and sets them for each identifier it selects.
+	refs := utils.ParentPolicyEndpointRefs("wide-peer-2", slicesOf(2))
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		setPEs(r, "bulk-6b8f9c7d4@npa-kwok", "wide-peer-2", parent)
+		utils.SetParentPolicyEndpoints(&r.podIdentifierToPolicyEndpointMap, &r.podIdentifierToPolicyEndpointMapMutex,
+			"bulk-6b8f9c7d4@npa-kwok", "wide-peer-2", refs)
 	}
 }
 

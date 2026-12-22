@@ -233,12 +233,12 @@ func (r *PolicyEndpointsReconciler) reconcileNetworkPolicy(ctx context.Context, 
 		// This is expected only if the error is due to inability to list the PE from the cache, in which case we should requeue the reconcile request
 		return nil, err
 	}
-	names := lo.Map(policyEndpoints, func(pe policyk8sawsv1.PolicyEndpoint, _ int) string { return pe.Name })
+	refs := utils.ParentPolicyEndpointRefs(parentNP, lo.Map(policyEndpoints, func(pe policyk8sawsv1.PolicyEndpoint, _ int) string { return pe.Name }))
 	selected, localPods := r.selectedPods(policyEndpoints)
 
 	for podIdentifier := range selected {
 		utils.SetParentPolicyEndpoints(&r.podIdentifierToPolicyEndpointMap, &r.podIdentifierToPolicyEndpointMapMutex,
-			podIdentifier, parentNP, names)
+			podIdentifier, parentNP, refs)
 	}
 	networkPolicyIdentifier := utils.GetNetworkPolicyIdentifier(parentNP, namespace)
 	stale := utils.DeriveStalePodIdentifiers(&r.networkPolicyToPodIdentifierMap, networkPolicyIdentifier, selected)
