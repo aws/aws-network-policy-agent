@@ -145,6 +145,7 @@ struct bpf_map_def_pvt aws_tc_config;
 struct bpf_map_def_pvt aws_tcp_reset_pending;
 
 #include "rst_on_deny.h"
+#include "ct_last_seen.h"
 
 static __always_inline int evaluateClusterPolicyByLookUp(struct keystruct trie_key, struct conntrack_key flow_key, __u32 *admin_tier_priority, __u8 *baseline_tier_action) {
 
@@ -511,7 +512,7 @@ int handle_ingress(struct __sk_buff *skb)
 				// memory, so this store updates the entry in place and no
 				// bpf_map_update_elem is needed. Refreshing last_seen here is
 				// what lets the userspace GC tell a reused flow from a stale one.
-				flow_val->last_seen = bpf_ktime_get_ns();
+				refresh_last_seen(&flow_val->last_seen);
 				return BPF_OK;
 			}
 
@@ -550,7 +551,7 @@ int handle_ingress(struct __sk_buff *skb)
 		// reversed tuple is an allowed flow: the key has no direction or TCP state.
 		if (reverse_flow_val != NULL && !is_tcp_syn) {
 			// Stored in place through the map value pointer, as above.
-			reverse_flow_val->last_seen = bpf_ktime_get_ns();
+			refresh_last_seen(&reverse_flow_val->last_seen);
 			return BPF_OK;
 		}
 

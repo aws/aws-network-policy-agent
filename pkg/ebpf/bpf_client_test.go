@@ -3198,14 +3198,24 @@ func TestRecoverBPFStatePolicyEventMaps(t *testing.T) {
 	assert.False(t, ok)
 }
 
-// tcConfig must match struct tc_config in tc_shared.h field for field: both
-// fields are __u32, so the struct is 8 bytes and the agent writes the scope where
+// tcConfig must match struct tc_config in tc_shared.h field for field: two __u32
+// and a __u64, so the struct is 16 bytes and the agent writes each setting where
 // the datapath reads it.
 func TestTCConfigLayoutMatchesDatapath(t *testing.T) {
 	var c tcConfig
-	assert.Equal(t, uintptr(8), unsafe.Sizeof(c))
+	assert.Equal(t, uintptr(16), unsafe.Sizeof(c))
 	assert.Equal(t, uintptr(0), unsafe.Offsetof(c.tcpResetOnDeny))
 	assert.Equal(t, uintptr(4), unsafe.Offsetof(c.policyEventScope))
+	assert.Equal(t, uintptr(8), unsafe.Offsetof(c.ctStampAfter))
+}
+
+// A publisher that cannot read the config must fail rather than write a config
+// with the other settings zeroed; the GC then skips the pass.
+func TestGCStartPublisherReadError(t *testing.T) {
+	publish := gcStartPublisher(goebpfmaps.BpfMap{MapFD: 1<<31 - 1})
+	err := publish(42)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read the TC config")
 }
 
 // The tests below attach the agent's compiled TC programs to a veth in a test
