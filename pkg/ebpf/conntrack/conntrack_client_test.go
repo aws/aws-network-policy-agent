@@ -8,6 +8,7 @@ import (
 
 	"github.com/aws/aws-network-policy-agent/pkg/utils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // fieldNames returns the exported field names of t in declaration order.
@@ -118,4 +119,34 @@ func TestEntryActiveFromRead(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// startEvictionPass must publish the pass start before evicting, and refuse the pass when it cannot.
+func TestStartEvictionPassPublishesBeforeEvicting(t *testing.T) {
+	var published []uint64
+	c := &conntrackClient{publishGCStart: func(gcStart uint64) error {
+		published = append(published, gcStart)
+		return nil
+	}}
+	before, err := utils.KtimeGetNs()
+	require.NoError(t, err)
+	gcStart, ok := c.startEvictionPass()
+	after, err := utils.KtimeGetNs()
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, []uint64{gcStart}, published, "the datapath gets the pass's reference time")
+	assert.GreaterOrEqual(t, gcStart, before)
+	assert.LessOrEqual(t, gcStart, after)
+}
+
+func TestStartEvictionPassSkipsWhenPublishFails(t *testing.T) {
+	c := &conntrackClient{publishGCStart: func(uint64) error { return errors.New("map update failed") }}
+	_, ok := c.startEvictionPass()
+	assert.False(t, ok, "no entry would be refreshed, so the pass must not evict")
+}
+
+func TestStartEvictionPassSkipsWithoutPublisher(t *testing.T) {
+	c := &conntrackClient{}
+	_, ok := c.startEvictionPass()
+	assert.False(t, ok)
 }

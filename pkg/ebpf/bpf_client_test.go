@@ -2950,14 +2950,15 @@ func TestRecoverBPFStatePolicyEventMaps(t *testing.T) {
 	assert.False(t, ok)
 }
 
-// tcConfig must match struct tc_config in tc_shared.h field for field: both
-// fields are __u32, so the struct is 8 bytes and the agent writes the scope where
+// tcConfig must match struct tc_config in tc_shared.h field for field: two __u32
+// and a __u64, so the struct is 16 bytes and the agent writes each setting where
 // the datapath reads it.
 func TestTCConfigLayoutMatchesDatapath(t *testing.T) {
 	var c tcConfig
-	assert.Equal(t, uintptr(8), unsafe.Sizeof(c))
+	assert.Equal(t, uintptr(16), unsafe.Sizeof(c))
 	assert.Equal(t, uintptr(0), unsafe.Offsetof(c.tcpResetOnDeny))
 	assert.Equal(t, uintptr(4), unsafe.Offsetof(c.policyEventScope))
+	assert.Equal(t, uintptr(8), unsafe.Offsetof(c.ctStampAfter))
 }
 
 // The tests below attach the agent's compiled TC programs to a veth in a test

@@ -22,7 +22,8 @@ type PodState struct {
 }
 
 // formatLastSeen renders last_seen as an age. now must be a CLOCK_MONOTONIC
-// reading, to match the clock the datapath stamps with.
+// reading, to match the clock the datapath stamps with. The datapath refreshes
+// the stamp once per conntrack GC pass, so the age can lag by up to one pass.
 func formatLastSeen(lastSeen, now uint64) string {
 	if lastSeen == 0 {
 		return "never"
