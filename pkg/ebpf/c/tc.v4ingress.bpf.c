@@ -372,7 +372,13 @@ int handle_ingress(struct __sk_buff *skb)
 
 	struct ethhdr *ether = data;
 	if (data + sizeof(*ether) > data_end) {
+		return unparsed_l2_verdict(ingress_pod_state_map);
+	}
+	if (ether->h_proto == NPA_ETH_P_ARP) {
 		return BPF_OK;
+	}
+	if (ether->h_proto != 0x08U) {
+		return unparsed_l2_verdict(ingress_pod_state_map);
 	}
 
 	if (ether->h_proto == 0x08U) {  // htons(ETH_P_IP) -> 0x08U
@@ -383,10 +389,10 @@ int handle_ingress(struct __sk_buff *skb)
 		struct sctphdr *l4_sctp_hdr = data + sizeof(struct iphdr);
 
 		if (data + sizeof(*ip) > data_end) {
-			return BPF_OK;
+			return unparsed_l2_verdict(ingress_pod_state_map);
 		}
 		if (ip->version != 4) {
-			return BPF_OK;
+			return unparsed_l2_verdict(ingress_pod_state_map);
 		}
 
 		// IP options move the transport header, so it is read from where ihl puts it.
@@ -570,7 +576,7 @@ int handle_ingress(struct __sk_buff *skb)
 		}
 		return verdict;
 	}
-	return BPF_OK;
+	return unparsed_l2_verdict(ingress_pod_state_map);
 }
 
 const volatile __u32 NPA_FILE_VERSION = 3;

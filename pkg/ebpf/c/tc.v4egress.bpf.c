@@ -399,7 +399,13 @@ int handle_egress(struct __sk_buff *skb)
 
 	struct ethhdr *ether = data;
 	if (data + sizeof(*ether) > data_end) {
+		return unparsed_l2_verdict(egress_pod_state_map);
+	}
+	if (ether->h_proto == NPA_ETH_P_ARP) {
 		return BPF_OK;
+	}
+	if (ether->h_proto != 0x08U) {
+		return unparsed_l2_verdict(egress_pod_state_map);
 	}
 
 	if (ether->h_proto == 0x08U) {  // htons(ETH_P_IP) -> 0x08U // IPv4 packets
@@ -410,10 +416,10 @@ int handle_egress(struct __sk_buff *skb)
 		struct sctphdr *l4_sctp_hdr = data + sizeof(struct iphdr);
 
 		if (data + sizeof(*ip) > data_end) {
-			return BPF_OK;
+			return unparsed_l2_verdict(egress_pod_state_map);
 		}
 		if (ip->version != 4) {
-			return BPF_OK;
+			return unparsed_l2_verdict(egress_pod_state_map);
 		}
 
 		// IP options move the transport header, so it is read from where ihl puts it.
@@ -586,7 +592,7 @@ int handle_egress(struct __sk_buff *skb)
 		// evaluateFlow. The flag is read only for RSTs.
 		return evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state, !(is_tcp_rst && tcp_reset_on_deny_enabled()));
 	}
-	return BPF_OK;
+	return unparsed_l2_verdict(egress_pod_state_map);
 }
 
 const volatile __u32 NPA_FILE_VERSION = 3;
