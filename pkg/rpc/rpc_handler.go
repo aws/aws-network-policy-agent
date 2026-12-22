@@ -141,7 +141,8 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 		if policiesAvailableInLocalCache {
 			var ingressRules, egressRules []fwrp.EbpfFirewallRules
 			ingressRules, egressRules, ingressPodState, egressPodState, err =
-				s.policyReconciler.DeriveFireWallRulesPerPodIdentifier(podIdentifier, in.K8S_POD_NAMESPACE)
+				s.policyReconciler.DeriveFireWallRulesForNewPod(podIdentifier,
+					types.NamespacedName{Name: in.K8S_POD_NAME, Namespace: in.K8S_POD_NAMESPACE})
 			if err != nil {
 				log().Errorf("Deriving firewall rules failed for podIdentifier: %s, error: %v", podIdentifier, err)
 				// The cache says policies select this pod, so fail closed: POLICIES_APPLIED over
