@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	constdef "github.com/aws/aws-ebpf-sdk-go/pkg/constants"
 	goelf "github.com/aws/aws-ebpf-sdk-go/pkg/elfparser"
 	goebpfmaps "github.com/aws/aws-ebpf-sdk-go/pkg/maps"
 	goebpfprogs "github.com/aws/aws-ebpf-sdk-go/pkg/progs"
@@ -777,18 +778,8 @@ func TestRecoverBPFState(t *testing.T) {
 	}
 
 	ProgramAndMap := map[string]goelf.BpfData{
-		"/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996-default_handle_ingress": {
-			Program: goebpfprogs.BpfProgram{
-				ProgFD: 1,
-			},
-			Maps: make(map[string]goebpfmaps.BpfMap),
-		},
-		"/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996-default_handle_egress": {
-			Program: goebpfprogs.BpfProgram{
-				ProgFD: 2,
-			},
-			Maps: make(map[string]goebpfmaps.BpfMap),
-		},
+		"/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996-default_handle_ingress": mapsForDirection("ingress", 1),
+		"/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996-default_handle_egress":  mapsForDirection("egress", 2),
 	}
 
 	type bpfContextValidation struct {
@@ -801,6 +792,7 @@ func TestRecoverBPFState(t *testing.T) {
 		isPolicyEventsMapPresent bool
 		eventsMapFD              int
 		bpfContextCount          int
+		closedFDs                []int
 		bpfContextValidation     map[string]bpfContextValidation
 	}
 
@@ -869,12 +861,7 @@ func TestRecoverBPFState(t *testing.T) {
 			currentProgramAndMap: lo.Assign(
 				ProgramAndMap,
 				map[string]goelf.BpfData{
-					"/sys/fs/bpf/globals/aws/programs/hello-udp-1234-default_handle_ingress": {
-						Program: goebpfprogs.BpfProgram{
-							ProgFD: 3,
-						},
-						Maps: make(map[string]goebpfmaps.BpfMap),
-					},
+					"/sys/fs/bpf/globals/aws/programs/hello-udp-1234-default_handle_ingress": mapsForDirection("ingress", 3),
 				},
 			),
 			want: want{
@@ -890,6 +877,36 @@ func TestRecoverBPFState(t *testing.T) {
 					"hello-udp-1234-default": {
 						ingressProbeFd: 3,
 						egressProbeFd:  0,
+					},
+				},
+			},
+			wantErr: nil,
+		},
+		{
+			name:               "Recovered program lacking a map is dropped",
+			updateIngressProbe: false,
+			updateEgressProbe:  false,
+			updateEventsProbe:  false,
+			currentGlobalMaps:  ConntrackandEventMaps,
+			currentProgramAndMap: lo.Assign(
+				ProgramAndMap,
+				map[string]goelf.BpfData{
+					"/sys/fs/bpf/globals/aws/programs/hello-udp-1234-default_handle_ingress": {
+						Program: goebpfprogs.BpfProgram{ProgFD: 3},
+						Maps:    map[string]goebpfmaps.BpfMap{utils.TC_INGRESS_MAP: {MapFD: 100}, utils.TC_CLUSTER_POLICY_INGRESS_MAP: {MapFD: 101}},
+					},
+				},
+			),
+			want: want{
+				isPolicyEventsMapPresent: true,
+				isConntrackMapPresent:    true,
+				eventsMapFD:              3,
+				bpfContextCount:          1,
+				closedFDs:                []int{3, 100, 101},
+				bpfContextValidation: map[string]bpfContextValidation{
+					"hello-udp-748dc8d996-default": {
+						ingressProbeFd: 1,
+						egressProbeFd:  2,
 					},
 				},
 			},
@@ -918,13 +935,23 @@ func TestRecoverBPFState(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			policyEndpointeBPFContext := new(sync.Map)
 			globapMaps := new(sync.Map)
-			gotIsConntrackMapPresent, gotIsPolicyEventsMapPresent, gotEventsMapFD, _, _, gotError := NewMockBpfClient().recoverBPFState(mockTCClient, mockBpfClient, policyEndpointeBPFContext, globapMaps,
+			c := NewMockBpfClient()
+			closed := recordClosedFDs(t)
+			// Shadow maps already present: the fixture maps carry no metadata to hydrate from.
+			for pinPath := range tt.currentProgramAndMap {
+				id, _ := utils.GetPodIdentifierFromBPFPinPath(pinPath)
+				for _, m := range []*sync.Map{c.ingressInMemoryMap, c.egressInMemoryMap, c.clusterPolicyIngressInMemoryMap, c.clusterPolicyEgressInMemoryMap} {
+					m.Store(id, &InMemoryBpfMap{})
+				}
+			}
+			gotIsConntrackMapPresent, gotIsPolicyEventsMapPresent, gotEventsMapFD, _, _, gotError := c.recoverBPFState(mockTCClient, mockBpfClient, policyEndpointeBPFContext, globapMaps,
 				tt.updateIngressProbe, tt.updateEgressProbe, tt.updateEventsProbe)
 			assert.Equal(t, tt.want.isConntrackMapPresent, gotIsConntrackMapPresent)
 			assert.Equal(t, tt.want.isPolicyEventsMapPresent, gotIsPolicyEventsMapPresent)
 			assert.Equal(t, tt.want.eventsMapFD, gotEventsMapFD)
 			assert.Equal(t, tt.wantErr, gotError)
 			assert.Equal(t, tt.want.bpfContextCount, sizeOfSyncMap(policyEndpointeBPFContext))
+			assert.ElementsMatch(t, tt.want.closedFDs, *closed, "only the dropped entry's own FDs are closed")
 
 			if tt.want.bpfContextValidation != nil {
 				for k, v := range tt.want.bpfContextValidation {
@@ -1736,7 +1763,7 @@ func TestBpfClient_ReAttachEbpfProbes_ReleasesPodIdentifierLocks(t *testing.T) {
 	go func() { done <- client.ReAttachEbpfProbes() }()
 	select {
 	case err := <-done:
-		assert.NoError(t, err)
+		assert.ErrorContains(t, err, "pod state map write")
 	case <-time.After(time.Second):
 		t.Fatal("ReAttachEbpfProbes did not return")
 	}
@@ -2433,7 +2460,7 @@ func TestBpfClient_ReAttachEbpfProbes_ReplacesFilter(t *testing.T) {
 			client.bpfSDKClient = mockSDKClient
 			client.bpfTCClient = mockTCClient
 
-			assert.NoError(t, client.ReAttachEbpfProbes())
+			assert.ErrorContains(t, client.ReAttachEbpfProbes(), "pod state map write", "fixture maps are not writable")
 			assert.True(t, client.HasBPFContext(podIdentifier))
 		})
 	}
@@ -2944,7 +2971,7 @@ func TestBpfClient_ReAttachEbpfProbes_FailedAttachKeepsRecoveredProgram(t *testi
 			}
 			client.bpfTCClient = mockTCClient
 
-			assert.NoError(t, client.ReAttachEbpfProbes())
+			assert.ErrorContains(t, client.ReAttachEbpfProbes(), "pod state map write", "fixture maps are not writable")
 			after, ok := client.policyEndpointeBPFContext.Load(podIdentifier)
 			require.True(t, ok)
 			assert.Equal(t, recovered, after)
@@ -3483,4 +3510,80 @@ func TestRetryAfterRollbackReplacesFilterKernel(t *testing.T) {
 	assert.Equal(t, [2][]uint32{{progID(t, retry.ingressFD)}, {progID(t, retry.egressFD)}}, hookIDs(t, link),
 		"each hook must run the retry's program")
 	assert.Zero(t, watcher.detaches)
+}
+
+func TestDefaultPodState(t *testing.T) {
+	assert.Equal(t, DEFAULT_ALLOW, defaultPodState("standard"))
+	assert.Equal(t, DEFAULT_ALLOW, defaultPodState(""))
+	assert.Equal(t, DEFAULT_DENY, defaultPodState("strict"))
+}
+
+func TestBpfClient_SeedMissingPodState_SkipsUnloadedAndReportsBadMaps(t *testing.T) {
+	client := NewMockBpfClient()
+	client.policyEndpointeBPFContext.Store("idle@ns", BPFContext{})
+	assert.NoError(t, client.seedMissingPodState())
+
+	notAMap := disposableFD(t)
+	defer syscall.Close(notAMap)
+	bad := mapsForDirection("ingress", 7)
+	bad.Maps[utils.TC_INGRESS_POD_STATE_MAP] = goebpfmaps.BpfMap{MapFD: uint32(notAMap)}
+	client.policyEndpointeBPFContext.Store("bad@ns", BPFContext{ingressPgmInfo: bad})
+	err := client.seedMissingPodState()
+	assert.ErrorContains(t, err, "seed pod_state key 0 for bad@ns: ingress pod state entry create")
+	assert.ErrorContains(t, err, "seed pod_state key 1 for bad@ns: ingress pod state entry create")
+	assert.Zero(t, client.podIdentifierLocks.len())
+}
+
+// Needs root: writes real BPF hash maps.
+func TestBpfClient_SeedMissingPodState_FillsOnlyAbsentEntries(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("creating BPF maps needs root")
+	}
+	newPodStateMap := func() goebpfmaps.BpfMap {
+		m, err := (&goebpfmaps.BpfMap{}).CreateBPFMap(goebpfmaps.CreateEBPFMapInput{
+			Type: uint32(constdef.BPF_MAP_TYPE_HASH), KeySize: 4, ValueSize: 1, MaxEntries: 2, Flags: constdef.BPF_F_NO_PREALLOC, Name: "t_pod_state",
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { syscall.Close(int(m.MapFD)) })
+		return m
+	}
+	lookup := func(m goebpfmaps.BpfMap, key int) (int, bool) {
+		k, v := uint32(key), pod_state{}
+		if m.GetMapEntry(uintptr(unsafe.Pointer(&k)), uintptr(unsafe.Pointer(&v))) != nil {
+			return 0, false
+		}
+		return int(v.state), true
+	}
+	for _, mode := range []struct {
+		name string
+		mode string
+		want int
+	}{{"standard", "standard", DEFAULT_ALLOW}, {"strict", "strict", DEFAULT_DENY}} {
+		t.Run(mode.name, func(t *testing.T) {
+			client := NewMockBpfClient()
+			client.networkPolicyMode = mode.mode
+			ingress, egress := mapsForDirection("ingress", 7), mapsForDirection("egress", 9)
+			ingressPS, egressPS := newPodStateMap(), newPodStateMap()
+			ingress.Maps[utils.TC_INGRESS_POD_STATE_MAP], egress.Maps[utils.TC_EGRESS_POD_STATE_MAP] = ingressPS, egressPS
+			k, v := uint32(POD_STATE_MAP_KEY), pod_state{state: uint8(POLICIES_APPLIED)}
+			require.NoError(t, ingressPS.CreateMapEntry(uintptr(unsafe.Pointer(&k)), uintptr(unsafe.Pointer(&v))))
+			client.policyEndpointeBPFContext.Store("ds@ns", BPFContext{ingressPgmInfo: ingress, egressPgmInfo: egress})
+
+			require.NoError(t, client.seedMissingPodState())
+			got, ok := lookup(ingressPS, POD_STATE_MAP_KEY)
+			assert.True(t, ok)
+			assert.Equal(t, POLICIES_APPLIED, got, "existing entry must not be overwritten")
+			got, ok = lookup(ingressPS, CLUSTER_POLICY_POD_STATE_MAP_KEY)
+			assert.True(t, ok)
+			assert.Equal(t, DEFAULT_ALLOW, got)
+			got, ok = lookup(egressPS, POD_STATE_MAP_KEY)
+			assert.True(t, ok)
+			assert.Equal(t, mode.want, got)
+			got, ok = lookup(egressPS, CLUSTER_POLICY_POD_STATE_MAP_KEY)
+			assert.True(t, ok)
+			assert.Equal(t, DEFAULT_ALLOW, got)
+
+			require.NoError(t, client.seedMissingPodState(), "second pass is a no-op")
+		})
+	}
 }
