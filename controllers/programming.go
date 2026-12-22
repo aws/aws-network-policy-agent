@@ -63,6 +63,16 @@ func LinkProgrammers(pe *PolicyEndpointsReconciler, cpe *ClusterPolicyEndpointsR
 	cpe.queuePeer = pe.programQueue.Add
 }
 
+// QueueProgramming queues podIdentifier for a programming pass.
+func (r *PolicyEndpointsReconciler) QueueProgramming(podIdentifier string) {
+	r.programQueue.Add(podIdentifier)
+}
+
+// QueueProgramming queues podIdentifier for a programming pass.
+func (r *ClusterPolicyEndpointsReconciler) QueueProgramming(podIdentifier string) {
+	r.programQueue.Add(podIdentifier)
+}
+
 // newProgrammingQueue returns a stage-2 queue. It exists from construction, so adding to it never
 // blocks, even before the manager starts the programming workers.
 func newProgrammingQueue(name string) priorityqueue.PriorityQueue[string] {

@@ -79,6 +79,9 @@ type MockBpfClient struct {
 	// BeforeAttach, if set, runs at the start of every AttacheBPFProbes call, outside the mock's
 	// lock, so a test can change state while a programming pass is attaching.
 	BeforeAttach func(pod types.NamespacedName, podIdentifier string)
+	// BeforeRuleMapWrite, if set, runs at the start of every UpdateEbpfMaps and
+	// UpdateClusterPolicyEbpfMaps call, outside the mock's lock.
+	BeforeRuleMapWrite func(podIdentifier string, clusterPolicy bool)
 
 	// Pods already deleted on the node. AttacheBPFProbes skips them, as production does;
 	// attaching any other pod registers its identifier's context.
@@ -267,6 +270,9 @@ func (m *MockBpfClient) forgetIdentifierLocked(podIdentifier string) {
 }
 
 func (m *MockBpfClient) UpdateEbpfMaps(podIdentifier string, ingressFirewallRules []fwrp.EbpfFirewallRules, egressFirewallRules []fwrp.EbpfFirewallRules) error {
+	if m.BeforeRuleMapWrite != nil {
+		m.BeforeRuleMapWrite(podIdentifier, false)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.CallLog = append(m.CallLog, "UpdateEbpfMaps")
@@ -287,6 +293,9 @@ func (m *MockBpfClient) UpdateEbpfMaps(podIdentifier string, ingressFirewallRule
 }
 
 func (m *MockBpfClient) UpdateClusterPolicyEbpfMaps(podIdentifier string, ingressFirewallRules []fwrp.EbpfFirewallRules, egressFirewallRules []fwrp.EbpfFirewallRules) error {
+	if m.BeforeRuleMapWrite != nil {
+		m.BeforeRuleMapWrite(podIdentifier, true)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.CallLog = append(m.CallLog, "UpdateClusterPolicyEbpfMaps")
