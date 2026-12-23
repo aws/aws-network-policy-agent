@@ -138,9 +138,10 @@ type PolicyEndpointsReconciler struct {
 	// time is observed at most once
 	lastObservedTriggerTimes sync.Map
 	// indexSeeded is set once the first reconcile has built podIdentifierToPolicyEndpointMap
-	// from every PolicyEndpoint in the cache. The seed runs under indexSeedMutex; the CNI path
-	// reads the flag without it.
+	// from every PolicyEndpoint in the cache. seeding holds the done channel of a seed that is
+	// running. The CNI path reads both without taking indexSeedMutex.
 	indexSeeded    atomic.Bool
+	seeding        atomic.Pointer[chan struct{}]
 	indexSeedMutex sync.Mutex
 	// Maps pod Identifier to list of PolicyEndpoint resources ([]utils.PolicyEndpointRef)
 	podIdentifierToPolicyEndpointMap sync.Map
@@ -189,13 +190,20 @@ func (r *PolicyEndpointsReconciler) reconcile(ctx context.Context, req EndpointR
 // from every PolicyEndpoint in the cache, once, before the first reconcile writes anything. After a
 // restart both maps are empty, and PolicyEndpoints are reconciled one at a time, so without this a
 // pod's first write would carry only the rules of the policies reconciled so far. It writes no
-// eBPF state, and it covers the reconcile path only. An error leaves the index unseeded so the request is retried.
+// eBPF state. An error leaves the index unseeded so the request is retried. A CNI ADD that
+// arrives while it runs waits for it through WaitForIndexSeed.
 func (r *PolicyEndpointsReconciler) seedPodIdentifierIndex(ctx context.Context) error {
 	r.indexSeedMutex.Lock()
 	defer r.indexSeedMutex.Unlock()
 	if r.indexSeeded.Load() {
 		return nil
 	}
+	done := make(chan struct{})
+	r.seeding.Store(&done)
+	defer func() {
+		r.seeding.Store(nil)
+		close(done)
+	}()
 	list := &policyk8sawsv1.PolicyEndpointList{}
 	if err := r.k8sClient.List(ctx, list, client.UnsafeDisableDeepCopy); err != nil {
 		return fmt.Errorf("list PolicyEndpoints to build the pod index: %w", err)
@@ -1059,10 +1067,28 @@ func (r *PolicyEndpointsReconciler) DeriveFireWallRulesPerPodIdentifier(podIdent
 	return ingressRules, egressRules, ingressState, egressState, nil
 }
 
-func (r *PolicyEndpointsReconciler) ArePoliciesAvailableInLocalCache(podIdentifier string) bool {
-	if !r.indexSeeded.Load() {
+// WaitForIndexSeed blocks only while a seed is running, for at most bound or until ctx ends.
+// It never waits for a seed that has not started, so an idle node or one with no
+// PolicyEndpoints returns at once. It reports whether the index is seeded on return.
+func (r *PolicyEndpointsReconciler) WaitForIndexSeed(ctx context.Context, bound time.Duration) bool {
+	if r.indexSeeded.Load() {
+		return true
+	}
+	done := r.seeding.Load()
+	if done == nil {
 		return false
 	}
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-*done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return r.indexSeeded.Load()
+}
+
+func (r *PolicyEndpointsReconciler) ArePoliciesAvailableInLocalCache(podIdentifier string) bool {
 	if policyEndpointList, ok := r.podIdentifierToPolicyEndpointMap.Load(podIdentifier); ok {
 		if len(policyEndpointList.([]utils.PolicyEndpointRef)) > 0 {
 			log().Infof("Active policies available against podIdentifier %s", podIdentifier)

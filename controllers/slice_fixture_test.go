@@ -412,6 +412,7 @@ type peFixture struct {
 	// getErr makes Get fail for the named PEs, modelling an API error while deriving rules.
 	getErr       map[string]error
 	listErr      error
+	listHook     func()
 	sliceParents map[string]string
 }
 
@@ -434,6 +435,9 @@ func newPEFixture(t *testing.T) *peFixture {
 	mockClient.EXPECT().
 		List(gomock.Any(), gomock.AssignableToTypeOf(&policyk8sawsv1.PolicyEndpointList{}), gomock.Any()).
 		DoAndReturn(func(_ context.Context, list *policyk8sawsv1.PolicyEndpointList, opts ...client.ListOption) error {
+			if fx.listHook != nil {
+				fx.listHook()
+			}
 			if fx.listErr != nil {
 				return fx.listErr
 			}
