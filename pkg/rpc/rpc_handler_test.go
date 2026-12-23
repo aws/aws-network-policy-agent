@@ -603,40 +603,44 @@ func TestEnforceNpToPod_ClusterDeriveFailure_KeepsDerivedNamespaceState(t *testi
 	assert.Equal(t, ebpf.DEFAULT_ALLOW, mockBpfClient.EgressCpPodStateByIdentifier[cpKey])
 }
 
+// newSeedTestReconciler returns a reconciler over two PolicyEndpoints that select the pod identifier
+// "nginx@default" on another node. With hold set, its first List (the seed's) blocks until hold closes.
+func newSeedTestReconciler(t *testing.T, hold, entered chan struct{}, mockBpfClient *ebpf.MockBpfClient) *controllers.PolicyEndpointsReconciler {
+	scheme := runtime.NewScheme()
+	require.NoError(t, policyk8sawsv1.AddToScheme(scheme))
+	var pes []client.Object
+	for _, n := range []string{"np-1", "np-2"} {
+		pes = append(pes, &policyk8sawsv1.PolicyEndpoint{
+			ObjectMeta: metav1.ObjectMeta{Name: n + "-abcde", Namespace: "default"},
+			Spec: policyk8sawsv1.PolicyEndpointSpec{
+				PolicyRef: policyk8sawsv1.PolicyReference{Name: n, Namespace: "default"},
+				PodSelectorEndpoints: []policyk8sawsv1.PodEndpoint{
+					{Name: "nginx-old123", Namespace: "default", PodIP: "10.0.0.5", HostIP: "10.0.0.9"},
+				},
+				Egress: []policyk8sawsv1.EndpointInfo{{CIDR: policyk8sawsv1.NetworkAddress("10.1." + n[3:] + ".0/24")}},
+			},
+		})
+	}
+	var once sync.Once
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pes...).
+		WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, o ...client.ListOption) error {
+			once.Do(func() {
+				if hold != nil {
+					close(entered)
+					<-hold
+				}
+			})
+			return c.List(ctx, l, o...)
+		}}).Build()
+	return controllers.NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", mockBpfClient)
+}
+
 // Every cell of the restart-window table: strict and standard mode, a pod attaching before the
 // index seed, during it and after it, selected by two policies or by none. An ADD during the seed
 // waits for it and then gets the full rules; before it, or when no seed runs, it does not wait and
 // gets what main gives (the mode default); after it, it gets the full rules without waiting.
 func TestEnforceNpToPod_IndexSeed(t *testing.T) {
-	newReconciler := func(t *testing.T, hold, entered chan struct{}, mockBpfClient *ebpf.MockBpfClient) *controllers.PolicyEndpointsReconciler {
-		scheme := runtime.NewScheme()
-		require.NoError(t, policyk8sawsv1.AddToScheme(scheme))
-		var pes []client.Object
-		for _, n := range []string{"np-1", "np-2"} {
-			pes = append(pes, &policyk8sawsv1.PolicyEndpoint{
-				ObjectMeta: metav1.ObjectMeta{Name: n + "-abcde", Namespace: "default"},
-				Spec: policyk8sawsv1.PolicyEndpointSpec{
-					PolicyRef: policyk8sawsv1.PolicyReference{Name: n, Namespace: "default"},
-					PodSelectorEndpoints: []policyk8sawsv1.PodEndpoint{
-						{Name: "nginx-old123", Namespace: "default", PodIP: "10.0.0.5", HostIP: "10.0.0.9"},
-					},
-					Egress: []policyk8sawsv1.EndpointInfo{{CIDR: policyk8sawsv1.NetworkAddress("10.1." + n[3:] + ".0/24")}},
-				},
-			})
-		}
-		var once sync.Once
-		k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pes...).
-			WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, o ...client.ListOption) error {
-				once.Do(func() {
-					if hold != nil {
-						close(entered)
-						<-hold
-					}
-				})
-				return c.List(ctx, l, o...)
-			}}).Build()
-		return controllers.NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", mockBpfClient)
-	}
+	newReconciler := newSeedTestReconciler
 	seedRequest := controllers.EndpointRequest{Endpoint: types.NamespacedName{Name: "np-1-abcde", Namespace: "default"}, Parent: "np-1"}
 
 	for _, mode := range []struct {
@@ -709,5 +713,43 @@ func TestEnforceNpToPod_IndexSeed(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// A pod that is not the first of its identifier on the node reads the index too: with no policies
+// known it would write the mode default over the maps its siblings share. During a seed it waits
+// instead and then leaves the shared maps alone.
+func TestEnforceNpToPod_NonFirstPodDuringIndexSeed(t *testing.T) {
+	for _, mode := range []string{"standard", "strict"} {
+		t.Run(mode, func(t *testing.T) {
+			hold, entered := make(chan struct{}), make(chan struct{})
+			mockBpfClient := &ebpf.MockBpfClient{AttachFirstPodInPodIdentifier: false, NetworkPolicyMode: mode}
+			reconciler := newSeedTestReconciler(t, hold, entered, mockBpfClient)
+			s := &server{policyReconciler: reconciler,
+				clusterPolicyReconciler: controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient)}
+			seedDone := make(chan error, 1)
+			go func() {
+				_, err := reconciler.Reconcile(context.Background(), controllers.EndpointRequest{
+					Endpoint: types.NamespacedName{Name: "np-1-abcde", Namespace: "default"}, Parent: "np-1"})
+				seedDone <- err
+			}()
+			<-entered
+			addDone := make(chan error, 1)
+			go func() {
+				_, err := s.EnforceNpToPod(context.Background(), &rpc.EnforceNpRequest{
+					K8S_POD_NAME: "nginx-new222", K8S_POD_NAMESPACE: "default", NETWORK_POLICY_MODE: mode, InterfaceCount: 1})
+				addDone <- err
+			}()
+			select {
+			case <-addDone:
+				t.Fatal("the ADD did not wait for the running seed")
+			case <-time.After(200 * time.Millisecond):
+			}
+			close(hold)
+			require.NoError(t, <-seedDone)
+			require.NoError(t, <-addDone)
+			assert.NotContains(t, mockBpfClient.CallLog, "UpdatePodStateEbpfMaps", "the shared pod_state must not be overwritten with the default")
+			assert.NotContains(t, mockBpfClient.CallLog, "UpdateEbpfMaps")
+		})
 	}
 }

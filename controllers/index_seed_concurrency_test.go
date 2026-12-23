@@ -55,23 +55,52 @@ func TestIndexSeed_ManyAddsRaceTheSeed(t *testing.T) {
 	assert.Zero(t, partial.Load(), "an ADD read a partly filled index")
 }
 
-// An ADD whose bound ends just before, at, or just after the seed finishes returns within the
-// bound whichever way it falls, and the index is complete once the seed is done.
+// A seed that ends well before the bound releases the waiter with true. One that outlasts the
+// bound makes the waiter give up with false, not earlier than the bound. Near the bound either
+// result is fine, but a true result means the index is complete, a false one means the bound passed,
+// and nothing waits much longer than the bound.
 func TestIndexSeed_AddAtTheBoundEdge(t *testing.T) {
-	const bound = 60 * time.Millisecond
-	for _, delta := range []time.Duration{-10 * time.Millisecond, -2 * time.Millisecond, 0, 2 * time.Millisecond, 10 * time.Millisecond} {
-		t.Run(fmt.Sprintf("seed ends bound%+v", delta), func(t *testing.T) {
+	const bound = 100 * time.Millisecond
+	tests := []struct {
+		name     string
+		endsAt   time.Duration
+		wantSeed *bool
+	}{
+		{name: "seed ends well before the bound", endsAt: 10 * time.Millisecond, wantSeed: ptrTo(true)},
+		{name: "seed ends just before the bound", endsAt: bound - 2*time.Millisecond},
+		{name: "seed ends at the bound", endsAt: bound},
+		{name: "seed ends just after the bound", endsAt: bound + 2*time.Millisecond},
+		{name: "seed outlasts the bound", endsAt: -1, wantSeed: ptrTo(false)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			fx, release, done := seedFixture(t)
-			time.AfterFunc(bound+delta, release)
+			if tt.endsAt >= 0 {
+				time.AfterFunc(tt.endsAt, release)
+			}
 			start := time.Now()
-			fx.r.WaitForIndexSeed(context.Background(), bound)
-			assert.Less(t, time.Since(start), bound+500*time.Millisecond)
+			seeded := fx.r.WaitForIndexSeed(context.Background(), bound)
+			elapsed := time.Since(start)
+			if tt.endsAt < 0 {
+				release()
+			}
 			require.NoError(t, <-done)
+			if tt.wantSeed != nil {
+				assert.Equal(t, *tt.wantSeed, seeded)
+			}
+			if seeded {
+				assert.Len(t, fx.identifierRefs(identifierOf("web-aaa")), 2, "a true result must mean the index is complete")
+			} else {
+				assert.GreaterOrEqual(t, elapsed, bound, "a false result must mean the bound passed")
+			}
+			assert.Less(t, elapsed, bound+time.Second)
 			assert.True(t, fx.r.WaitForIndexSeed(context.Background(), bound))
 			assert.Len(t, fx.identifierRefs(identifierOf("web-aaa")), 2)
 		})
 	}
 }
+
+func ptrTo[T any](v T) *T { return &v }
 
 // A failed seed releases every waiter, and the next reconcile seeds for the waiters that follow.
 func TestIndexSeed_ListErrorThenRetry(t *testing.T) {
