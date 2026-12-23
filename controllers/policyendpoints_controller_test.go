@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	policyendpoint "github.com/aws/aws-network-policy-agent/api/v1alpha1"
 	mock_client "github.com/aws/aws-network-policy-agent/mocks/controller-runtime/client"
@@ -16,6 +18,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -101,6 +104,16 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 				return nil
 			},
 		).MaxTimes(3)
+
+		// The first reconcile seeds the pod index with one cluster-wide List.
+		mockClient.EXPECT().List(gomock.Any(), gomock.AssignableToTypeOf(&policyendpoint.PolicyEndpointList{}), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, list *policyendpoint.PolicyEndpointList, opts ...client.ListOption) error {
+				*list = policyendpoint.PolicyEndpointList{
+					Items: []policyendpoint.PolicyEndpoint{policyEndpoint},
+				}
+				return nil
+			},
+		).Times(1)
 
 		mockClient.EXPECT().List(gomock.Any(), gomock.AssignableToTypeOf(&policyendpoint.PolicyEndpointList{}), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, list *policyendpoint.PolicyEndpointList, opts ...client.ListOption) error {
@@ -639,6 +652,8 @@ func TestSameNamedNetworkPoliciesInDifferentNamespacesRemainIndependent(t *testi
 		func(ctx context.Context, list *policyendpoint.PolicyEndpointList, opts ...client.ListOption) error {
 			listOpts := (&client.ListOptions{}).ApplyOptions(opts)
 			switch listOpts.Namespace {
+			case "":
+				*list = policyendpoint.PolicyEndpointList{Items: []policyendpoint.PolicyEndpoint{policyEndpointA, policyEndpointB}}
 			case namespaceA:
 				*list = policyendpoint.PolicyEndpointList{Items: []policyendpoint.PolicyEndpoint{policyEndpointA}}
 			case namespaceB:
@@ -1406,47 +1421,144 @@ func TestDeriveDefaultPodIsolation(t *testing.T) {
 }
 
 func TestArePoliciesAvailableInLocalCache(t *testing.T) {
-	type want struct {
-		activePoliciesAvailable bool
-	}
-
 	tests := []struct {
 		name               string
 		podIdentifier      string
 		policyEndpointName []string
-		want               want
+		want               bool
 	}{
-		{
-			name:               "Active policies present against the PodIdentifier",
-			podIdentifier:      "foo-bar",
-			policyEndpointName: []string{"foo", "bar"},
-			want: want{
-				activePoliciesAvailable: true,
-			},
-		},
-
-		{
-			name:          "No Active policies present against the PodIdentifier",
-			podIdentifier: "foo-bar",
-			want: want{
-				activePoliciesAvailable: false,
-			},
-		},
+		{name: "Active policies present against the PodIdentifier", podIdentifier: "foo-bar",
+			policyEndpointName: []string{"foo", "bar"}, want: true},
+		{name: "No Active policies present against the PodIdentifier", podIdentifier: "foo-bar"},
 	}
 
 	for _, tt := range tests {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		mockClient := mock_client.NewMockClient(ctrl)
-		policyEndpointReconciler := NewPolicyEndpointsReconciler(mockClient, "", nil)
-		policyEndpointReconciler.podIdentifierToPolicyEndpointMap.Store(tt.podIdentifier, refsOf("np", tt.policyEndpointName...))
-
 		t.Run(tt.name, func(t *testing.T) {
-			activePoliciesAvailable := policyEndpointReconciler.ArePoliciesAvailableInLocalCache(tt.podIdentifier)
-			assert.Equal(t, tt.want.activePoliciesAvailable, activePoliciesAvailable)
+			policyEndpointReconciler := NewPolicyEndpointsReconciler(nil, "", nil)
+			policyEndpointReconciler.podIdentifierToPolicyEndpointMap.Store(tt.podIdentifier, refsOf("np", tt.policyEndpointName...))
+			assert.Equal(t, tt.want, policyEndpointReconciler.ArePoliciesAvailableInLocalCache(tt.podIdentifier))
 		})
 	}
+}
+
+// seedFixture returns a fixture with two policies selecting one pod and a seed held in its List.
+func seedFixture(t *testing.T) (fx *peFixture, release func(), seedDone <-chan error) {
+	fx = newPEFixture(t)
+	fx.setSlices(
+		sliceSpec{name: "np-1-aaaaa", parent: "np-1", pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("10.0.1.0/24")}},
+		sliceSpec{name: "np-2-aaaaa", parent: "np-2", pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("10.0.2.0/24")}},
+	)
+	hold := make(chan struct{})
+	fx.listHook = func() { <-hold }
+	var once sync.Once
+	release = func() { once.Do(func() { close(hold) }) }
+	t.Cleanup(release)
+	done := make(chan error, 1)
+	go func() { done <- fx.reconcileEvent("np-1-aaaaa") }()
+	require.Eventually(t, func() bool { return fx.r.seeding.Load() != nil }, 5*time.Second, time.Millisecond)
+	return fx, release, done
+}
+
+// WaitForIndexSeed waits only while a seed is running, never past its bound or the context, and
+// never for a seed that has not started.
+func TestWaitForIndexSeed(t *testing.T) {
+	const bound = 5 * time.Second
+	tests := []struct {
+		name       string
+		run        func(t *testing.T) (seeded bool, elapsed time.Duration)
+		wantSeeded bool
+		minWait    time.Duration
+		maxWait    time.Duration
+	}{
+		{name: "no seed running and none done: no wait", maxWait: time.Second, run: func(t *testing.T) (bool, time.Duration) {
+			r := NewPolicyEndpointsReconciler(nil, "", nil)
+			start := time.Now()
+			return r.WaitForIndexSeed(context.Background(), bound), time.Since(start)
+		}},
+		{name: "already seeded: no wait", wantSeeded: true, maxWait: time.Second, run: func(t *testing.T) (bool, time.Duration) {
+			r := NewPolicyEndpointsReconciler(nil, "", nil)
+			r.indexSeeded.Store(true)
+			start := time.Now()
+			return r.WaitForIndexSeed(context.Background(), bound), time.Since(start)
+		}},
+		{name: "seed running then finishes: waits for it", wantSeeded: true, minWait: 100 * time.Millisecond, maxWait: time.Second,
+			run: func(t *testing.T) (bool, time.Duration) {
+				fx, release, done := seedFixture(t)
+				time.AfterFunc(100*time.Millisecond, release)
+				start := time.Now()
+				seeded := fx.r.WaitForIndexSeed(context.Background(), bound)
+				elapsed := time.Since(start)
+				require.NoError(t, <-done)
+				return seeded, elapsed
+			}},
+		{name: "seed outlasts the bound: gives up at the bound", minWait: 100 * time.Millisecond, maxWait: time.Second,
+			run: func(t *testing.T) (bool, time.Duration) {
+				fx, release, done := seedFixture(t)
+				start := time.Now()
+				seeded := fx.r.WaitForIndexSeed(context.Background(), 100*time.Millisecond)
+				elapsed := time.Since(start)
+				release()
+				require.NoError(t, <-done)
+				return seeded, elapsed
+			}},
+		{name: "context ends first: returns at once", minWait: 50 * time.Millisecond, maxWait: time.Second,
+			run: func(t *testing.T) (bool, time.Duration) {
+				fx, release, done := seedFixture(t)
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				seeded := fx.r.WaitForIndexSeed(ctx, bound)
+				elapsed := time.Since(start)
+				release()
+				require.NoError(t, <-done)
+				return seeded, elapsed
+			}},
+		{name: "seed List fails: waiter is released, index stays unseeded", maxWait: time.Second,
+			run: func(t *testing.T) (bool, time.Duration) {
+				fx, release, done := seedFixture(t)
+				fx.listErr = errors.New("cache not ready")
+				time.AfterFunc(50*time.Millisecond, release)
+				start := time.Now()
+				seeded := fx.r.WaitForIndexSeed(context.Background(), bound)
+				elapsed := time.Since(start)
+				require.Error(t, <-done)
+				assert.Nil(t, fx.r.seeding.Load(), "a failed seed must not leave a waiter target behind")
+				return seeded, elapsed
+			}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			seeded, elapsed := tt.run(t)
+			assert.Equal(t, tt.wantSeeded, seeded)
+			assert.GreaterOrEqual(t, elapsed, tt.minWait)
+			assert.Less(t, elapsed, tt.maxWait)
+		})
+	}
+}
+
+// Before the first reconcile, after a failed seed and after a good one, the CNI path reads the
+// index as main does: empty until the seed has run, then every policy of the pod.
+func TestArePoliciesAvailable_FollowsSeed(t *testing.T) {
+	fx := newPEFixture(t)
+	fx.setSlices(
+		sliceSpec{name: "np-1-aaaaa", parent: "np-1", pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("10.0.1.0/24")}},
+		sliceSpec{name: "np-2-aaaaa", parent: "np-2", pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("10.0.2.0/24")}},
+	)
+	id := identifierOf("web-aaa")
+	assert.False(t, fx.r.ArePoliciesAvailableInLocalCache(id), "before the first reconcile")
+
+	fx.listErr = errors.New("cache not ready")
+	require.Error(t, fx.reconcileEvent("np-1-aaaaa"))
+	assert.False(t, fx.r.ArePoliciesAvailableInLocalCache(id), "after a failed seed")
+	assert.Empty(t, fx.bpf.IngressByIdentifier, "a failed seed writes nothing")
+
+	fx.listErr = nil
+	require.NoError(t, fx.reconcileEvent("np-1-aaaaa"))
+	assert.True(t, fx.r.WaitForIndexSeed(context.Background(), time.Second))
+	assert.True(t, fx.r.ArePoliciesAvailableInLocalCache(id), "after the seed")
+	ingress, _, _, _, err := fx.r.DeriveFireWallRulesPerPodIdentifier(id, fixtureNamespace)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"10.0.1.0/24", "10.0.2.0/24"}, cidrsOf(ingress))
 }
 
 func TestDeriveFireWallRulesPerPodIdentifier(t *testing.T) {
@@ -2410,4 +2522,43 @@ func TestPolicyEndpointReconcile_IgnoresPodsOutsideItsNamespace(t *testing.T) {
 			assertUnchanged("after its own policy reconciled again")
 		})
 	}
+}
+
+// A CNI reader that waits for the seed before it reads must never see a pod with fewer policies
+// than the cache holds, however long the seed takes. Run under -race.
+func TestArePoliciesAvailable_NeverPartialWhileSeeding(t *testing.T) {
+	const policies = 2000
+	specs := make([]sliceSpec, policies)
+	for i := range specs {
+		parent := fmt.Sprintf("np-%04d", i)
+		specs[i] = sliceSpec{name: parent + "-aaaaa", parent: parent,
+			pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("10.0.0.0/24")}}
+	}
+	fx := newPEFixture(t)
+	fx.setSlices(specs...)
+	id := identifierOf("web-aaa")
+
+	done := make(chan error, 1)
+	go func() { done <- fx.reconcileEvent(specs[0].name) }()
+	require.Eventually(t, func() bool { return fx.r.seeding.Load() != nil || fx.r.indexSeeded.Load() }, 5*time.Second, 10*time.Microsecond)
+	partial, reads := 0, 0
+	for finished := false; !finished; {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			finished = true
+		default:
+		}
+		fx.r.WaitForIndexSeed(context.Background(), 10*time.Second)
+		if fx.r.ArePoliciesAvailableInLocalCache(id) {
+			reads++
+			if refs := fx.identifierRefs(id); len(refs) != policies {
+				partial++
+			}
+		}
+		runtime.Gosched()
+	}
+	assert.Zero(t, partial, "reads saw a partly filled index")
+	assert.Positive(t, reads)
+	assert.Len(t, fx.identifierRefs(id), policies)
 }
