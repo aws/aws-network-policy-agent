@@ -113,6 +113,8 @@ func TestIndexSeed_RelistAfterSeeding(t *testing.T) {
 	require.NoError(t, fx.reconcileEvent(specs[0].name))
 	require.True(t, fx.r.indexSeeded.Load())
 
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	var shrunk, waited atomic.Int32
@@ -126,9 +128,7 @@ func TestIndexSeed_RelistAfterSeeding(t *testing.T) {
 					return
 				default:
 				}
-				start := time.Now()
-				fx.r.WaitForIndexSeed(context.Background(), 10*time.Second)
-				if time.Since(start) > 100*time.Millisecond {
+				if !fx.r.WaitForIndexSeed(cancelled, time.Nanosecond) {
 					waited.Add(1)
 				}
 				if len(fx.identifierRefs(id)) != policies {
@@ -147,6 +147,6 @@ func TestIndexSeed_RelistAfterSeeding(t *testing.T) {
 	close(stop)
 	wg.Wait()
 	assert.Zero(t, shrunk.Load(), "the index changed size during the relist")
-	assert.Zero(t, waited.Load(), "an ADD waited after the seed")
+	assert.Zero(t, waited.Load(), "the index reported unseeded after the seed")
 	assert.True(t, fx.r.indexSeeded.Load())
 }
