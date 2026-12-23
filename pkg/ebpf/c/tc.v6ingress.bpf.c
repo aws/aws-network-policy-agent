@@ -371,13 +371,7 @@ int handle_ingress(struct __sk_buff *skb)
 
 	struct ethhdr *ether = data;
 	if (data + sizeof(*ether) > data_end) {
-		return unparsed_l2_verdict(ingress_pod_state_map);
-	}
-	if (ether->h_proto == NPA_ETH_P_ARP) {
-		return BPF_OK;
-	}
-	if (ether->h_proto != 0xdd86) {
-		return unparsed_l2_verdict(ingress_pod_state_map);
+		goto unparsed;
 	}
 
 	if (ether->h_proto == 0xdd86) {  // htons(ETH_P_IPV6) -> 0x086ddU
@@ -385,11 +379,11 @@ int handle_ingress(struct __sk_buff *skb)
 		struct ipv6hdr *ip = data;
 
 		if (data + sizeof(*ip) > data_end) {
-			return unparsed_l2_verdict(ingress_pod_state_map);
+			goto unparsed;
 		}
 
 		if (ip->version != 6) {
-			return unparsed_l2_verdict(ingress_pod_state_map);
+			goto unparsed;
 		}
 
 		struct ipv6_l4_info l4 = {};
@@ -511,6 +505,11 @@ int handle_ingress(struct __sk_buff *skb)
 		}
 		return verdict;
 	}
+	if (ether->h_proto == NPA_ETH_P_ARP) {
+		return BPF_OK;
+	}
+
+unparsed:
 	return unparsed_l2_verdict(ingress_pod_state_map);
 }
 

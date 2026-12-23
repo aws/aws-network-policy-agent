@@ -27,7 +27,8 @@ func withVLANTags(frame []byte, tags ...uint16) []byte {
 
 func arpFrame() []byte {
 	frame := binary.BigEndian.AppendUint16(append(append([]byte{}, clientMAC...), podMAC...), ethTypeARP)
-	frame = binary.BigEndian.AppendUint16(frame, ethTypeIPv4) // hardware/protocol type
+	frame = binary.BigEndian.AppendUint16(frame, 1)           // hardware type: Ethernet
+	frame = binary.BigEndian.AppendUint16(frame, ethTypeIPv4) // protocol type
 	frame = append(frame, 6, 4, 0, 1)                         // sizes, request
 	frame = append(frame, podMAC...)
 	frame = append(frame, []byte{10, 0, 1, 2}...)
@@ -71,12 +72,10 @@ func TestUnparsedL2FramesKernel(t *testing.T) {
 			for _, d := range []struct {
 				name     string
 				progFD   int
-				setState func(int)
+				podState goebpfmaps.BpfMap
 			}{
-				{"ingress", progs.ingressFD,
-					func(state int) { writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, state) }},
-				{"egress", progs.egressFD,
-					func(state int) { writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, state) }},
+				{"ingress", progs.ingressFD, progs.ingressPodState},
+				{"egress", progs.egressFD, progs.egressPodState},
 			} {
 				t.Run(d.name, func(t *testing.T) {
 					for _, tc := range []struct {
@@ -97,7 +96,7 @@ func TestUnparsedL2FramesKernel(t *testing.T) {
 						})
 					}
 
-					d.setState(DEFAULT_ALLOW)
+					writePodState(t, d.podState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 					for _, tc := range []struct {
 						name   string
 						packet []byte
@@ -115,21 +114,23 @@ func TestUnparsedL2FramesKernel(t *testing.T) {
 						})
 					}
 
-					d.setState(DEFAULT_ALLOW)
-					writePodState(t, mapForDirection(progs, d.name), CLUSTER_POLICY_POD_STATE_MAP_KEY, POLICIES_APPLIED)
-					verdict, _ := testRun(t, d.progFD, tagged)
-					assert.Equal(t, uint32(tcActShot), verdict, "cluster policy state drops unparsed frames")
-					writePodState(t, mapForDirection(progs, d.name), CLUSTER_POLICY_POD_STATE_MAP_KEY, DEFAULT_ALLOW)
-					d.setState(DEFAULT_DENY)
+					for _, tc := range []struct {
+						name               string
+						namespace, cluster int
+					}{
+						{"namespaced policy", POLICIES_APPLIED, DEFAULT_ALLOW},
+						{"cluster policy", DEFAULT_ALLOW, POLICIES_APPLIED},
+					} {
+						t.Run(tc.name+" double VLAN", func(t *testing.T) {
+							writePodState(t, d.podState, POD_STATE_MAP_KEY, tc.namespace)
+							writePodState(t, d.podState, CLUSTER_POLICY_POD_STATE_MAP_KEY, tc.cluster)
+							clearMap(t, progs.conntrack)
+							verdict, _ := testRun(t, d.progFD, tagged)
+							assert.Equal(t, uint32(tcActShot), verdict)
+						})
+					}
 				})
 			}
 		})
 	}
-}
-
-func mapForDirection(progs loadedFamily, direction string) goebpfmaps.BpfMap {
-	if direction == "ingress" {
-		return progs.ingressPodState
-	}
-	return progs.egressPodState
 }
