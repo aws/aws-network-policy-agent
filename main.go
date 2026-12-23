@@ -121,7 +121,9 @@ func main() {
 		ebpfClient := lo.Must1(ebpf.NewBpfClient(ctx, nodeIP, ctrlConfig.EnablePolicyEventLogs, ctrlConfig.EnableCloudWatchLogs,
 			ctrlConfig.EnableIPv6, ctrlConfig.ConntrackCacheCleanupPeriod, ctrlConfig.ConntrackCacheTableSize, npMode, isMultiNICEnabled, ctrlConfig.LogLevel,
 			ctrlConfig.EnableTCPResetOnDeny, ctrlConfig.PolicyEventLogsDenyOnly))
-		ebpfClient.ReAttachEbpfProbes()
+		if err := ebpfClient.ReAttachEbpfProbes(); err != nil {
+			log.Errorf("reattaching eBPF probes: %v", err)
+		}
 
 		policyEndpointController = controllers.NewPolicyEndpointsReconciler(mgr.GetClient(), nodeIP, ebpfClient)
 
