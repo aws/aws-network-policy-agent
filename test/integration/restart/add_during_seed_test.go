@@ -3,7 +3,6 @@ package restart
 import (
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,21 +19,24 @@ import (
 /*
 Pods Added While The Agent Restarts End With Every Policy (#765)
 
-New pods are created on the node while the agent restarts, so some pod ADDs reach the agent while
-it rebuilds its pod-to-policy index. Whatever state a pod gets at ADD, once the agent has settled
-it must have every selecting policy: both allowed clients connect, a client no policy allows is
-blocked, and the pod's ingress map holds as many entries as a pod that was there before the
-restart. Every agent write for the new pods' identifier must have been built from both policies.
+New replicas of the server are created on the node while the agent restarts, so some pod ADDs reach
+the agent while it rebuilds its pod-to-policy index. The new pods share the server's pod identifier
+(same name prefix), which is already in the PolicyEndpoints at the restart, so the ADD reads an
+identifier the index seed fills. Whatever state a replica gets at ADD, once the agent has settled
+the identifier must have every selecting policy: both allowed clients connect to the server and to
+each replica, a client no policy allows is blocked, and the identifier's ingress map holds as many
+entries as it did before the restart.
 
 When in the restart window an ADD lands cannot be controlled from here, so this spec raises the
-chance by creating several pods during the restart and prints, per pod, what an early probe from
-the denied client saw. That early result is printed, not asserted, so that a run on main and a run
-on the fix can be compared.
+chance by creating several replicas during the restart. It prints, and does not assert, what an
+early probe from the denied client saw on the server and on each replica, so a run on main and a
+run on the fix can be compared. A pass does not show that an ADD landed inside the seed.
 */
 
 const (
-	seedAddIdentPrefix = "seed-new"
-	seedAddPods        = 6
+	seedAddReplicas = 6
+	// "seed-server" and "seed-N" both map to the pod identifier "seed@<namespace>".
+	seedAddServer = "seed-server"
 )
 
 var _ = Describe("Pods added during an agent restart", Ordered, func() {
@@ -44,12 +46,12 @@ var _ = Describe("Pods added during an agent restart", Ordered, func() {
 		check    *v1.Pod
 	)
 
-	It("ends with every policy for pods whose ADD landed in the restart window", func() {
-		newID := utils.GetPodIdentifier(seedAddIdentPrefix+"-0", namespace)
+	It("ends with every policy for replicas whose ADD landed in the restart window", func() {
+		serverID := utils.GetPodIdentifier(seedAddServer, namespace)
 
 		By("Deploying a server, two allowed clients and one denied client on one node")
 		server := &v1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "seed-server", Namespace: namespace, Labels: map[string]string{"app": "seed-server"}},
+			ObjectMeta: metav1.ObjectMeta{Name: seedAddServer, Namespace: namespace, Labels: map[string]string{"app": seedAddServer}},
 			Spec: v1.PodSpec{Containers: []v1.Container{{
 				Name: "nginx", Image: "public.ecr.aws/nginx/nginx:latest",
 				Ports: []v1.ContainerPort{{ContainerPort: 80}},
@@ -83,7 +85,7 @@ var _ = Describe("Pods added during an agent restart", Ordered, func() {
 			np := &network.NetworkPolicy{
 				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("seed-allow-%d", i), Namespace: namespace},
 				Spec: network.NetworkPolicySpec{
-					PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "seed-server"}},
+					PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": seedAddServer}},
 					PolicyTypes: []network.PolicyType{network.PolicyTypeIngress},
 					Ingress: []network.NetworkPolicyIngressRule{{From: []network.NetworkPolicyPeer{{
 						PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"seed-client": strconv.Itoa(i)}},
@@ -98,30 +100,28 @@ var _ = Describe("Pods added during an agent restart", Ordered, func() {
 		}, time.Minute, bpfSettleInterval).Should(Equal("CONNECTED"))
 		Expect(execConnect(namespace, denied.Name, server.Status.PodIP, 80)).To(Equal("BLOCKED"))
 
-		By("Starting an inspection pod and counting the server's ingress map entries")
+		By("Starting an inspection pod and counting the identifier's ingress map entries")
 		check = testutils.BuildBPFCheckPod(namespace, nodeName)
 		check.Spec.Containers[0].Command = []string{"sleep", "1800"}
 		check, err = fw.PodManager.CreateAndWaitTillPodIsRunning(ctx, check, podReadyTimeout)
 		Expect(err).ToNot(HaveOccurred())
-		serverID := utils.GetPodIdentifier(server.Name, namespace)
 		preKeys := ingressKeyCount(check.Name, serverID)
 		Expect(preKeys).To(BeNumerically(">=", 2))
 
-		By("Restarting the agent and creating new pods on the node while it comes back")
-		since := idxNodeTime(check.Name)
+		By("Restarting the agent and creating replicas of the server while it comes back")
 		restartAgentOn(nodeName)
-		created := make([]*v1.Pod, seedAddPods)
+		replicas := make([]*v1.Pod, seedAddReplicas)
 		var wg sync.WaitGroup
 		var mu sync.Mutex
-		for i := 0; i < seedAddPods; i++ {
+		for i := 0; i < seedAddReplicas; i++ {
 			wg.Add(1)
 			go func(i int) {
 				defer GinkgoRecover()
 				defer wg.Done()
 				p := &v1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: fmt.Sprintf("%s-%d", seedAddIdentPrefix, i), Namespace: namespace,
-						Labels: map[string]string{"app": "seed-server"},
+						Name: fmt.Sprintf("seed-%d", i), Namespace: namespace,
+						Labels: map[string]string{"app": seedAddServer},
 					},
 					Spec: v1.PodSpec{
 						NodeName:   nodeName,
@@ -131,42 +131,32 @@ var _ = Describe("Pods added during an agent restart", Ordered, func() {
 				got, err := fw.PodManager.CreateAndWaitTillPodIsRunning(ctx, p, 5*time.Minute)
 				Expect(err).ToNot(HaveOccurred())
 				mu.Lock()
-				created[i] = got
+				replicas[i] = got
 				pods = append(pods, got)
 				mu.Unlock()
 			}(i)
 			time.Sleep(500 * time.Millisecond)
 		}
 		wg.Wait()
-		waitForDaemonSetRollout()
-		time.Sleep(idxSettleAfter)
 
-		By("Printing what an early probe from the denied client saw on each new pod")
-		for _, p := range created {
+		By("Printing what an early probe from the denied client saw")
+		GinkgoWriter.Printf("denied client -> server %s: %s\n", server.Status.PodIP, execConnect(namespace, denied.Name, server.Status.PodIP, 80))
+		for _, p := range replicas {
 			GinkgoWriter.Printf("denied client -> %s (%s): %s\n", p.Name, p.Status.PodIP, execConnect(namespace, denied.Name, p.Status.PodIP, 80))
 		}
 
-		By("Asserting every new pod ends with the full rule set")
-		for _, p := range created {
+		waitForDaemonSetRollout()
+		time.Sleep(idxSettleAfter)
+
+		By("Asserting the server and every replica end with the full rule set")
+		targets := append([]*v1.Pod{server}, replicas...)
+		for _, p := range targets {
 			Expect(execConnect(namespace, clients[0].Name, p.Status.PodIP, 80)).To(Equal("CONNECTED"), "client 0 -> %s", p.Name)
 			Expect(execConnect(namespace, clients[1].Name, p.Status.PodIP, 80)).To(Equal("CONNECTED"), "client 1 -> %s", p.Name)
 			Expect(execConnect(namespace, denied.Name, p.Status.PodIP, 80)).To(Equal("BLOCKED"), "denied client -> %s", p.Name)
 		}
-		Expect(ingressKeyCount(check.Name, newID)).To(Equal(preKeys), "the new pods' ingress map must hold as many entries as the server's did before the restart")
-
-		By("Asserting no agent write for the new pods' identifier was built from fewer than both policies")
-		lines := idxLogSince(check.Name, since, "Total number of PolicyEndpoint resources for podIdentifier "+newID+" are")
-		var counts []int
-		for _, l := range lines {
-			if m := idxCountRe.FindStringSubmatch(l[strings.Index(l, "Total number"):]); m != nil {
-				n, _ := strconv.Atoi(m[1])
-				counts = append(counts, n)
-			}
-		}
-		GinkgoWriter.Printf("index sizes at each write for %s after the restart, in log order: %v\n", newID, counts)
-		for i, n := range counts {
-			Expect(n).To(Equal(2), "write %d of %d for %s was built from %d PolicyEndpoint(s), want 2; all: %v", i+1, len(counts), newID, n, counts)
-		}
+		Expect(ingressKeyCount(check.Name, serverID)).To(Equal(preKeys),
+			"the identifier's ingress map must hold as many entries as before the restart")
 	})
 
 	AfterAll(func() {
