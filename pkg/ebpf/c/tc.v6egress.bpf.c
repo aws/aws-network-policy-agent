@@ -393,7 +393,7 @@ int handle_egress(struct __sk_buff *skb)
 
 	struct ethhdr *ether = data;
 	if (data + sizeof(*ether) > data_end) {
-		return BPF_OK;
+		goto unparsed;
 	}
 
 	if (ether->h_proto == 0xdd86) {  // htons(ETH_P_IPV6) -> 0x086ddU
@@ -401,11 +401,11 @@ int handle_egress(struct __sk_buff *skb)
 		struct ipv6hdr *ip = data;
 
 		if (data + sizeof(*ip) > data_end) {
-			return BPF_OK;
+			goto unparsed;
 		}
 
 		if (ip->version != 6) {
-			return BPF_OK;
+			goto unparsed;
 		}
 
 		struct ipv6_l4_info l4 = {};
@@ -516,7 +516,12 @@ int handle_egress(struct __sk_buff *skb)
 		// evaluateFlow. The flag is read only for RSTs.
 		return evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state, !(is_tcp_rst && tcp_reset_on_deny_enabled()));
 	}
-	return BPF_OK;
+	if (ether->h_proto == NPA_ETH_P_ARP) {
+		return BPF_OK;
+	}
+
+unparsed:
+	return unparsed_l2_verdict(egress_pod_state_map);
 }
 
 const volatile __u32 NPA_FILE_VERSION = 3;
