@@ -397,7 +397,7 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 		}
 	}
 
-	ebpfClient.conntrackClient = conntrack.NewConntrackClient(conntrackMap, enableIPv6)
+	ebpfClient.conntrackClient = conntrack.NewConntrackClient(conntrackMap, gcStartPublisher(tcConfigMap), enableIPv6)
 	log().Info("Initialized Conntrack client")
 
 	if enablePolicyEventLogs {
@@ -1362,11 +1362,12 @@ func (l *bpfClient) loadTCSharedMaps(reloadMaps bool) (goebpfmaps.BpfMap, goebpf
 	return config, dropCount, nil
 }
 
-// tcConfig mirrors struct tc_config in pkg/ebpf/c/tc_shared.h. Both fields are
-// __u32, so the struct is 8 bytes with no padding.
+// tcConfig mirrors struct tc_config in pkg/ebpf/c/tc_shared.h. Two __u32 and a
+// __u64, so the struct is 16 bytes with no padding.
 type tcConfig struct {
 	tcpResetOnDeny   uint32
 	policyEventScope uint32
+	ctStampAfter     uint64
 }
 
 // tcConfigKey is TC_CONFIG_KEY in pkg/ebpf/c/tc_shared.h: the config map is
@@ -1383,6 +1384,25 @@ func writeTCConfig(configMap goebpfmaps.BpfMap, enableTCPResetOnDeny bool, polic
 	config.policyEventScope = policyEventScope
 	key := tcConfigKey
 	return configMap.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&config)), 0)
+}
+
+// gcStartPublisher returns the GC's writer of ct_stamp_after, which keeps the other settings.
+func gcStartPublisher(configMap goebpfmaps.BpfMap) func(gcStart uint64) error {
+	return func(gcStart uint64) error {
+		key := tcConfigKey
+		var config tcConfig
+		if err := configMap.GetMapEntry(uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&config))); err != nil {
+			sdkAPIErr.WithLabelValues("GetMapEntry-TCConfig").Inc()
+			return fmt.Errorf("read the TC config: %v", err)
+		}
+		config.ctStampAfter = gcStart
+		key = tcConfigKey
+		if err := configMap.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&config)), 0); err != nil {
+			sdkAPIErr.WithLabelValues("UpdateMapEntry-TCConfig").Inc()
+			return fmt.Errorf("write the TC config: %v", err)
+		}
+		return nil
+	}
 }
 
 // closeAfterFailedUnpin closes an FD the SDK left open because unpinning failed.
