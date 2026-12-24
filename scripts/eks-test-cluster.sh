@@ -101,6 +101,15 @@ addons:
     resolveConflicts: overwrite
 EOF
     eksctl update addon -f "$tmp_config" --force
+    # The addon's own agent image is what customers upgrade from, and it matches
+    # the installed VPC CNI, so the upgrade suite uses it as its from image. Record
+    # it before the image under test replaces it.
+    kubectl rollout status daemonset/aws-node -n kube-system --timeout=300s
+    local addon_image
+    addon_image=$(kubectl get daemonset aws-node -n kube-system \
+        -o jsonpath='{.spec.template.spec.containers[?(@.name=="aws-eks-nodeagent")].image}')
+    [[ -n "$addon_image" ]] || { echo "no aws-eks-nodeagent image on the aws-node daemonset" >&2; exit 1; }
+    kubectl annotate daemonset aws-node -n kube-system --overwrite "npa-test/addon-agent-image=$addon_image"
     kubectl set image daemonset/aws-node -n kube-system aws-eks-nodeagent="$NODE_AGENT_IMAGE"
     kubectl rollout status daemonset/aws-node -n kube-system --timeout=300s
 }
