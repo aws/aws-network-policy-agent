@@ -804,3 +804,53 @@ func TestPolicyEndpointSlices_DeleteOfUnseenSliceIsNoop(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []string{shared}, got)
 }
+
+// Deleting one of a policy's slices drops that policy's rules from a local pod it no longer
+// lists, even while a sibling slice still selects the pod's identifier through a replica on
+// another node. The sibling's entry survives on the identifier (the identifier is not stale
+// for the policy), so the delete flow's same-parent skip in deriveIngressAndEgressFirewallRules
+// is what keeps the sibling's rules off the local pod; only other policies' rules remain.
+func TestPolicySlices_DeleteFlowDropsTheParentsSiblingRules(t *testing.T) {
+	web := identifierOf("web-aaa") // web-bbb, on the other node, shares the identifier
+	for _, otherPolicy := range []bool{true, false} {
+		name := "no other policy selects the pod"
+		if otherPolicy {
+			name = "another policy still selects the pod"
+		}
+		t.Run(name, func(t *testing.T) {
+			fx := newPEFixture(t)
+			slices := []sliceSpec{
+				{name: "np-1-aaaaa", parent: "np-1", pods: []podRef{localPod("web-aaa", "10.1.1.1")},
+					ingress: []ruleRef{allow("192.168.90.1/32")}},
+				{name: "np-1-bbbbb", parent: "np-1", pods: []podRef{remotePod("web-bbb", "10.1.2.1")},
+					ingress: []ruleRef{allow("192.168.90.2/32")}},
+			}
+			if otherPolicy {
+				slices = append(slices, sliceSpec{name: "np-2-aaaaa", parent: "np-2",
+					pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("192.168.90.9/32")}})
+			}
+			fx.setSlices(slices...)
+			fx.reconcileAll()
+			require.Contains(t, fx.ingressCIDRs(web), "192.168.90.2/32", "setup: the sibling's rule applies while np-1 lists the local pod")
+
+			fx.setSlices(slices[1:]...)
+			fx.reset()
+			require.NoError(t, fx.reconcileDeleted("np-1-aaaaa"))
+
+			assert.Contains(t, refNames(fx.identifierRefs(web)), "np-1-bbbbb",
+				"the sibling still selects the identifier on another node, so its entry stays")
+			if otherPolicy {
+				assert.Equal(t, []string{"192.168.90.9/32"}, fx.ingressCIDRs(web),
+					"only np-2's rule applies; np-1 no longer lists the local pod")
+				state, ok := fx.podState(web)
+				require.True(t, ok)
+				assert.Equal(t, ebpf.POLICIES_APPLIED, state)
+			} else {
+				fx.assertRulesCleared(web)
+				state, ok := fx.podState(web)
+				require.True(t, ok)
+				assert.Equal(t, ebpf.DEFAULT_ALLOW, state, "no policy lists the local pod, so it returns to baseline")
+			}
+		})
+	}
+}
