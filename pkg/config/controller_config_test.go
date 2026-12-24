@@ -128,3 +128,11 @@ func TestParseArgsLeftoverArguments(t *testing.T) {
 	assert.True(t, cfg.PolicyEventLogsDenyOnly)
 	assert.Empty(t, rest)
 }
+
+// The flag is ignored, but a configuration that sets it must still parse.
+func TestMaxConcurrentReconcilesFlagIsAccepted(t *testing.T) {
+	fs := pflag.NewFlagSet("agent", pflag.ContinueOnError)
+	var cfg ControllerConfig
+	cfg.BindFlags(fs)
+	require.NoError(t, fs.Parse([]string{"--max-concurrent-reconciles=4"}))
+}

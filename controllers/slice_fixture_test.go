@@ -187,7 +187,7 @@ func newCPEFixture(t *testing.T) *cpeFixture {
 		sliceParents: map[string]string{},
 	}
 	fx.client = mockClient
-	fx.r = NewClusterPolicyEndpointsReconciler(mockClient, fixtureNodeIP, fx.bpf)
+	fx.r = newTestClusterPolicyEndpointsReconciler(t, mockClient, fixtureNodeIP, fx.bpf)
 
 	mockClient.EXPECT().
 		List(gomock.Any(), gomock.AssignableToTypeOf(&policyk8sawsv1.ClusterPolicyEndpointList{}), gomock.Any()).
@@ -309,8 +309,7 @@ func (fx *cpeFixture) parentIdentifiers(parent string) ([]string, bool) {
 }
 
 func (fx *cpeFixture) reconcile(name string) error {
-	cpe := fx.store[name]
-	return fx.r.reconcileClusterPolicyEndpoint(context.TODO(), &cpe)
+	return fx.reconcileUnder(name, fx.store[name].Spec.PolicyRef.Name)
 }
 
 // reconcileDeleted reconciles a slice that is gone from the API server, or, after
@@ -323,7 +322,7 @@ func (fx *cpeFixture) reconcileEvent(name string) error {
 }
 
 func (fx *cpeFixture) reconcileUnder(name, parent string) error {
-	return fx.r.reconcile(context.TODO(), cpeRequest(name, parent))
+	return fx.r.reconcileAndProgram(context.TODO(), cpeRequest(name, parent))
 }
 
 func cpeRequest(name, parent string) EndpointRequest {
@@ -428,7 +427,7 @@ func newPEFixture(t *testing.T) *peFixture {
 		sliceParents:    map[string]string{},
 	}
 	fx.client = mockClient
-	fx.r = NewPolicyEndpointsReconciler(mockClient, fixtureNodeIP, fx.bpf)
+	fx.r = newTestPolicyEndpointsReconciler(t, mockClient, fixtureNodeIP, fx.bpf)
 
 	mockClient.EXPECT().
 		List(gomock.Any(), gomock.AssignableToTypeOf(&policyk8sawsv1.PolicyEndpointList{}), gomock.Any()).
@@ -543,8 +542,7 @@ func (fx *peFixture) assertRulesCleared(podIdentifier string) {
 }
 
 func (fx *peFixture) reconcile(name string) error {
-	pe := fx.store[name]
-	return fx.r.reconcilePolicyEndpoint(context.TODO(), &pe)
+	return fx.reconcileUnder(name, fx.store[name].Spec.PolicyRef.Name)
 }
 
 func (fx *peFixture) reconcileDeleted(name string) error { return fx.reconcileEvent(name) }
@@ -555,7 +553,7 @@ func (fx *peFixture) reconcileEvent(name string) error {
 }
 
 func (fx *peFixture) reconcileUnder(name, parent string) error {
-	return fx.r.reconcile(context.TODO(), fx.request(name, parent))
+	return fx.r.reconcileAndProgram(context.TODO(), fx.request(name, parent))
 }
 
 func (fx *peFixture) request(name, parent string) EndpointRequest {
@@ -610,17 +608,25 @@ func (fx *peFixture) egressCIDRs(podIdentifier string) []string {
 	return cidrsOf(fx.bpf.EgressByIdentifier[podIdentifier])
 }
 
+// podState returns the ingress pod_state, or else the last write or seed of either direction.
+// assertPodStates checks both directions.
 func (fx *peFixture) podState(podIdentifier string) (int, bool) {
-	// Return the ingress pod_state. With per-direction writes, ingress is written first
-	// and represents whether the pod has any namespace-tier policies applied. Use
-	// IngressPodStateByIdentifier when available (populated by the per-direction writes);
-	// fall back to PodStateByIdentifier for paths that still use combined writes.
 	k := ebpf.PodStateKey{PodIdentifier: podIdentifier, MapKey: ebpf.POD_STATE_MAP_KEY}
 	if state, ok := fx.bpf.IngressPodStateByIdentifier[k]; ok {
 		return state, true
 	}
 	state, ok := fx.bpf.PodStateByIdentifier[k]
 	return state, ok
+}
+
+// assertPodStates checks podIdentifier's ingress and egress pod_state.
+func (fx *peFixture) assertPodStates(podIdentifier string, ingress, egress int) {
+	fx.t.Helper()
+	k := ebpf.PodStateKey{PodIdentifier: podIdentifier, MapKey: ebpf.POD_STATE_MAP_KEY}
+	gotIngress, ingressOK := fx.bpf.IngressPodStateByIdentifier[k]
+	gotEgress, egressOK := fx.bpf.EgressPodStateByIdentifier[k]
+	require.True(fx.t, ingressOK && egressOK, "pod_state of %s is not written in both directions", podIdentifier)
+	assert.Equal(fx.t, []int{ingress, egress}, []int{gotIngress, gotEgress}, "pod_state of %s (ingress, egress)", podIdentifier)
 }
 
 // podStateActive returns POLICIES_APPLIED if any direction is POLICIES_APPLIED, so tests
