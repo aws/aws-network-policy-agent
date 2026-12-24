@@ -171,7 +171,7 @@ var _ = Describe("Pod policy index after agent restart", Ordered, func() {
 	})
 })
 
-// ingressKeyCount returns the number of "Key:" entries in the pod's ingress map, read with the
+// ingressKeyCount returns the number of entries (IPv4 or IPv6 dump format) in the pod's ingress map, read with the
 // agent CLI on the node.
 func ingressKeyCount(checkPod, podID string) int {
 	out, err := fw.PodManager.ExecInPod(namespace, checkPod,
@@ -184,9 +184,18 @@ func ingressKeyCount(checkPod, podID string) int {
 	dump, err := fw.PodManager.ExecInPod(namespace, checkPod,
 		[]string{"chroot", "/host", "/opt/cni/bin/aws-eks-na-cli", "ebpf", "dump-maps", strconv.Itoa(id)})
 	Expect(err).ToNot(HaveOccurred())
+	return countDumpKeys(dump)
+}
+
+// dumpKeyLine matches one entry line of the agent CLI's dump-maps output: "Key: <ip>/<len>" on
+// IPv4 and "Key : IP/Prefixlen - <ip>/<len>" on IPv6.
+var dumpKeyLine = regexp.MustCompile(`^Key ?:`)
+
+// countDumpKeys returns the number of map entries in a dump-maps output.
+func countDumpKeys(dump string) int {
 	n := 0
 	for _, l := range strings.Split(dump, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(l), "Key:") {
+		if dumpKeyLine.MatchString(strings.TrimSpace(l)) {
 			n++
 		}
 	}
@@ -201,7 +210,7 @@ nohup sh -c '
 while [ ! -e %[1]s ]; do
   ID=$(%[3]s loaded-ebpfdata 2>/dev/null | awk -v p="%[4]s" '"'"'/^=+$/ {cur=0} index($0, "Pod Identifier : " p " ") {cur=1} cur && /Map Name:/ {n=$NF} cur && /Map ID:/ && n=="ingress_map" {print $NF; exit}'"'"')
   if [ -n "$ID" ]; then
-    C=$(%[3]s dump-maps $ID 2>/dev/null | grep -c "^Key:")
+    C=$(%[3]s dump-maps $ID 2>/dev/null | grep -cE "^Key ?:")
     echo "$(date +%%s.%%N) $C" >> %[2]s
   fi
   sleep 0.1
