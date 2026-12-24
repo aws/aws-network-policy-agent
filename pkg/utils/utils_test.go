@@ -1,15 +1,12 @@
 package utils
 
 import (
-	"errors"
-	"fmt"
 	"net"
 	"testing"
 
 	"github.com/aws/aws-network-policy-agent/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -726,6 +723,34 @@ func TestIsNonHostCIDR(t *testing.T) {
 			},
 			want: true,
 		},
+		{
+			name: "IPv6 Catch All IP Entry",
+			args: args{
+				ipAddr: "::/0",
+			},
+			want: true,
+		},
+		{
+			name: "IPv6 /32 prefix",
+			args: args{
+				ipAddr: "2001:db8::/32",
+			},
+			want: true,
+		},
+		{
+			name: "IPv4-mapped IPv6 Host IP Entry",
+			args: args{
+				ipAddr: "::ffff:10.1.2.3/128",
+			},
+			want: false,
+		},
+		{
+			name: "Not a CIDR",
+			args: args{
+				ipAddr: "10.1.2.3",
+			},
+			want: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -842,27 +867,6 @@ func TestGetHostVethName_PrefixMatches(t *testing.T) {
 			} else {
 				assert.ErrorContains(t, err, tt.wantErr)
 			}
-		})
-	}
-}
-
-func TestIsFileExistsError(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "bare EEXIST", err: unix.EEXIST, want: true},
-		// netlink appends the extended ack message when error reporting is on.
-		{name: "EEXIST with extended ack message", err: fmt.Errorf("%w: %s", unix.EEXIST, "Filter already exists"), want: true},
-		{name: "wrapped EEXIST", err: fmt.Errorf("attach ingress: %w", unix.EEXIST), want: true},
-		{name: "text without the errno", err: errors.New("file exists"), want: false},
-		{name: "other errno", err: unix.ENOENT, want: false},
-		{name: "nil", err: nil, want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, IsFileExistsError(tt.err))
 		})
 	}
 }

@@ -200,7 +200,7 @@ static __always_inline int evaluateNamespacePolicyByLookUp(struct keystruct trie
 	}
 
 	for (int i = 0; i < MAX_PORT_PROTOCOL; i++, trie_val++){
-		if (trie_val->protocol == RESERVED_IP_PROTOCOL) {
+		if (trie_val->protocol == RESERVED_IP_PROTOCOL || trie_val->protocol == 0) {
 			return ACTION_DENY;
 		}
 		
@@ -261,7 +261,9 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 				bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 				evt->verdict = 1;
 				evt->tier = ADMIN_TIER;
-				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				if (policy_scope_allows_accept()) {
+					bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				}
 				return BPF_OK;
 			}
 			default:
@@ -277,7 +279,9 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 			bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0); // 0 - BPF_ANY
 			evt->verdict = 1;
 			evt->tier = NETWORK_POLICY_TIER;
-			bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+			if (policy_scope_allows_accept()) {
+				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+			}
 			return BPF_OK;
 		}
 		case ACTION_DENY:{
@@ -299,7 +303,9 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 				bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 				evt->verdict = 1;
 				evt->tier = BASELINE_TIER;
-				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				if (policy_scope_allows_accept()) {
+					bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				}
 				return BPF_OK;
 			}
 			case ACTION_PASS:{
@@ -309,7 +315,9 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 					bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 					evt->verdict = 1;
 					evt->tier = DEFAULT_TIER;
-					bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+					if (policy_scope_allows_accept()) {
+						bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+					}
 					return BPF_OK;
 				}
 				case DEFAULT_DENY: {
@@ -336,6 +344,7 @@ int handle_ingress(struct __sk_buff *skb)
 	struct conntrack_value *flow_val;
 	struct conntrack_key reverse_flow_key;
 	struct conntrack_value *reverse_flow_val;
+	bool is_tcp_syn = false;
 	void *data_end = (void *)(long)skb->data_end;
 	void *data = (void *)(long)skb->data;
 	__u8 dest_ip[4];
@@ -344,9 +353,26 @@ int handle_ingress(struct __sk_buff *skb)
 	__builtin_memset(&dest_ip, 0, sizeof(dest_ip));
 	__builtin_memset(&reverse_flow_key, 0, sizeof(reverse_flow_key));
 
+	/* Linearize the L2+L3+L4 headers so a packet whose headers sit in
+	 * non-linear skb frags reaches the policy evaluator: the verifier can
+	 * read only [skb->data, skb->data_end), which covers only the linear
+	 * region. The pre-check keeps already-linear packets on the direct
+	 * fast path, so the helper (and its clone-copy / allocation via
+	 * skb_ensure_writable) only runs when needed. Fail closed on helper
+	 * error, then re-derive data/data_end. */
+	__u32 need = sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct tcphdr);
+	if (need > skb->len)
+		need = skb->len;
+	if (data + need > data_end) {
+		if (bpf_skb_pull_data(skb, need) < 0)
+			return BPF_DROP;
+		data_end = (void *)(long)skb->data_end;
+		data = (void *)(long)skb->data;
+	}
+
 	struct ethhdr *ether = data;
 	if (data + sizeof(*ether) > data_end) {
-		return BPF_OK;
+		goto unparsed;
 	}
 
 	if (ether->h_proto == 0x08U) {  // htons(ETH_P_IP) -> 0x08U
@@ -357,34 +383,73 @@ int handle_ingress(struct __sk_buff *skb)
 		struct sctphdr *l4_sctp_hdr = data + sizeof(struct iphdr);
 
 		if (data + sizeof(*ip) > data_end) {
-			return BPF_OK;
+			goto unparsed;
 		}
 		if (ip->version != 4) {
-			return BPF_OK;
+			goto unparsed;
 		}
 
-		switch (ip->protocol) {
-			case IPPROTO_TCP:
-				if (data + sizeof(*ip) + sizeof(*l4_tcp_hdr) > data_end) {
-					return BPF_OK;
+		// IP options move the transport header, so it is read from where ihl puts it.
+		// An ihl below 5 is malformed and leaves the ports at 0.
+		if (ip->ihl != 5) {
+			if (ip->ihl > 5) {
+				__u32 l4_off = ETH_HLEN + ip->ihl * 4;
+				if (ip->protocol == IPPROTO_TCP) {
+					struct tcphdr th;
+					if (bpf_skb_load_bytes(skb, l4_off, &th, sizeof(th)) == 0) {
+						l4_src_port = bpf_ntohs(th.source);
+						l4_dst_port = bpf_ntohs(th.dest);
+						is_tcp_syn = th.syn && !th.ack;
+					}
+				} else if (ip->protocol == IPPROTO_UDP || ip->protocol == IPPROTO_SCTP) {
+					__be16 ports[2];
+					if (bpf_skb_load_bytes(skb, l4_off, ports, sizeof(ports)) == 0) {
+						l4_src_port = bpf_ntohs(ports[0]);
+						l4_dst_port = bpf_ntohs(ports[1]);
+					}
 				}
-				l4_src_port = (((((unsigned short)(l4_tcp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_tcp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->dest) & 0xFF00) >> 8));
-				break;
-			case IPPROTO_UDP:
-				if (data + sizeof(*ip) + sizeof(*l4_udp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_udp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_udp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->dest) & 0xFF00) >> 8));
-				break;
-			case IPPROTO_SCTP:
-				if (data + sizeof(*ip) + sizeof(*l4_sctp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_sctp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_sctp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->dest) & 0xFF00) >> 8));
-				break;
+			}
+		} else {
+			switch (ip->protocol) {
+				case IPPROTO_TCP:
+					if (data + sizeof(*ip) + sizeof(*l4_tcp_hdr) > data_end) {
+						return ipv4_short_l4_verdict(ip);
+					}
+					l4_src_port = (((((unsigned short)(l4_tcp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->source) & 0xFF00) >> 8));
+					l4_dst_port = (((((unsigned short)(l4_tcp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->dest) & 0xFF00) >> 8));
+					is_tcp_syn = l4_tcp_hdr->syn && !l4_tcp_hdr->ack;
+					break;
+				case IPPROTO_UDP:
+					if (data + sizeof(*ip) + sizeof(*l4_udp_hdr) > data_end) {
+						return ipv4_short_l4_verdict(ip);
+					}
+					l4_src_port = (((((unsigned short)(l4_udp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->source) & 0xFF00) >> 8));
+					l4_dst_port = (((((unsigned short)(l4_udp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->dest) & 0xFF00) >> 8));
+					break;
+				case IPPROTO_SCTP:
+					if (data + sizeof(*ip) + sizeof(*l4_sctp_hdr) > data_end) {
+						return ipv4_short_l4_verdict(ip);
+					}
+					l4_src_port = (((((unsigned short)(l4_sctp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->source) & 0xFF00) >> 8));
+					l4_dst_port = (((((unsigned short)(l4_sctp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->dest) & 0xFF00) >> 8));
+					break;
+			}
+		}
+
+		// Only the first fragment of a datagram carries the L4 header, so for a
+		// fragment with a non-zero offset the bytes read above are payload, not
+		// ports or flags. Discard what they produced. Ports of 0 match only
+		// a rule that applies to any port, so the fragment is still delivered
+		// wherever policy allows the peer on any port, as it is today.
+		// Dropping it instead would lose the whole datagram, since the receiver
+		// cannot reassemble without it. is_tcp_syn is reset too: left set from
+		// payload bytes, it could force a reverse-flow hit that is really an
+		// established response through full re-evaluation with the now-zeroed
+		// ports, which only an ANY_PORT rule matches.
+		if (bpf_ntohs(ip->frag_off) & IPV4_FRAG_OFFSET_BITS) {
+			l4_src_port = 0;
+			l4_dst_port = 0;
+			is_tcp_syn = false;
 		}
 
 		trie_key.prefix_len = 32;
@@ -481,7 +546,9 @@ int handle_ingress(struct __sk_buff *skb)
 		//Check if it's a response packet
 		reverse_flow_val = bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key);
 
-		if (reverse_flow_val != NULL) {
+		// A SYN without ACK opens a connection, so it is evaluated even when its
+		// reversed tuple is an allowed flow: the key has no direction or TCP state.
+		if (reverse_flow_val != NULL && !is_tcp_syn) {
 			// Stored in place through the map value pointer, as above.
 			reverse_flow_val->last_seen = bpf_ktime_get_ns();
 			return BPF_OK;
@@ -491,7 +558,8 @@ int handle_ingress(struct __sk_buff *skb)
 		int verdict = evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state);
 #ifdef NPA_CT_SHORTEN_ON_DENY
 		// A denied SYN leaves a kernel conntrack entry that is never answered.
-		if (verdict == BPF_DROP) {
+		// Skipped when the SYN hit a reverse flow: the kernel entry is the live connection's.
+		if (verdict == BPF_DROP && !bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key)) {
 			shorten_denied_syn_v4(skb);
 		}
 #endif
@@ -502,7 +570,12 @@ int handle_ingress(struct __sk_buff *skb)
 		}
 		return verdict;
 	}
-	return BPF_OK;
+	if (ether->h_proto == NPA_ETH_P_ARP) {
+		return BPF_OK;
+	}
+
+unparsed:
+	return unparsed_l2_verdict(ingress_pod_state_map);
 }
 
 const volatile __u32 NPA_FILE_VERSION = 3;

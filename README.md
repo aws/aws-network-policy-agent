@@ -36,11 +36,17 @@ Set this flag to `true` to enable the Network Policy feature support.
 
 #### `enable-policy-event-logs`
 
-Type: Boolean
+Type: Boolean, or `deny-only`
 
 Default: false
 
-Set this flag to `true` to enable the collection & logging of policy decision logs.
+Set this flag to `true` to enable the collection & logging of policy decision logs for both ACCEPT and DENY verdicts.
+
+Set it to `deny-only` to log DENY verdicts only. The datapath does not emit ACCEPT events, so there are no ACCEPT flow lines and no ACCEPT CloudWatch events at any log level.
+
+Accepted values are `true`, `false` and `deny-only` (any case), plus the other spellings a Boolean flag accepts (`t`, `T`, `TRUE`, `True`, `1`, `f`, `F`, `FALSE`, `False`, `0`). Any other value, including `all` and `deny`, makes the agent exit at startup with an error. Pass the value with `=`, as in `--enable-policy-event-logs=deny-only`. A value separated by a space, as in `--enable-policy-event-logs deny-only`, makes the agent exit at startup.
+
+`deny-only` needs an agent image that includes it. An older agent exits on the value.
 
 > Notice: Enabling this feature requires one CPU core per node.
 
@@ -99,8 +105,13 @@ Type: String
 Default: debug
 
 Sets the logging verbosity for the Network Policy Agent. Valid options are: debug, info, warn, error.
-DENY flow logs are always logged, regardless of the log level.
-ACCEPT flow logs are logged only at debug level, and only if --enable-policy-event-logs is set to true
+
+Policy decision logs (see `enable-policy-event-logs`) share this level, because they are written to `network-policy-agent.log` through the same logger:
+- DENY flow logs are written at `info`, so they appear in the log file only at `debug` and `info`. At `warn` and `error` they are not written to the file.
+- ACCEPT flow logs are written at `debug`, so they appear only at `debug`, and only if `--enable-policy-event-logs` is set to `true`. With `--enable-policy-event-logs=deny-only`, ACCEPT flow logs are not emitted at any log level.
+- CloudWatch delivery (`--enable-cloudwatch-logs`) does not go through the logger and is not affected by this level. DENY events reach CloudWatch at every log level.
+
+To keep DENY flow logs in the file while reducing agent diagnostics, use `info`.
 
 #### `conntrack-cache-cleanup-period` (from v1.0.7+)
 

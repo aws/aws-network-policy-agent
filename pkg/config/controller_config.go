@@ -2,6 +2,9 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/aws/aws-network-policy-agent/pkg/logger"
 
@@ -29,6 +32,7 @@ const (
 	flagConntrackCacheTableSize        = "conntrack-cache-table-size"
 	flagEnableProfiling                = "enable-profiling"
 	flagEnableTCPResetOnDeny           = "enable-tcp-reset-on-deny"
+	policyEventLogsDenyOnly            = "deny-only"
 )
 
 // ControllerConfig contains the controller configuration
@@ -43,8 +47,11 @@ type ControllerConfig struct {
 	LogFileMaxBackups int
 	// MaxConcurrentReconciles specifies the max number of reconcile loops
 	MaxConcurrentReconciles int
-	// Enable Policy decision logs
+	// Enable Policy decision logs. Set by --enable-policy-event-logs for true and deny-only.
 	EnablePolicyEventLogs bool
+	// PolicyEventLogsDenyOnly limits Policy decision logs to DENY verdicts. Set by
+	// --enable-policy-event-logs=deny-only, which also sets EnablePolicyEventLogs.
+	PolicyEventLogsDenyOnly bool
 	// Enable Policy decision logs streaming to CloudWatch
 	EnableCloudWatchLogs bool
 	// Enable IPv6 mode
@@ -78,7 +85,13 @@ func (cfg *ControllerConfig) BindFlags(fs *pflag.FlagSet) {
 		"Set the controller maximum number of rotated log files to retain")
 	fs.IntVar(&cfg.MaxConcurrentReconciles, flagMaxConcurrentReconciles, defaultMaxConcurrentReconciles, ""+
 		"Maximum number of concurrent reconcile loops")
-	fs.BoolVar(&cfg.EnablePolicyEventLogs, flagEnablePolicyEventLogs, false, "If enabled, policy decision logs will be collected & logged")
+	// A bare --enable-policy-event-logs means true, like a bool flag. Other values need the
+	// = form. ParseArgs rejects "--enable-policy-event-logs deny-only", which would
+	// otherwise parse as true and leave deny-only as an ignored argument.
+	fs.VarPF(newPolicyEventLogsValue(&cfg.EnablePolicyEventLogs, &cfg.PolicyEventLogsDenyOnly), flagEnablePolicyEventLogs, "", ""+
+		"If enabled, policy decision logs will be collected & logged. Accepts true, false or deny-only. "+
+		"With deny-only, only DENY decisions are logged: the datapath does not emit ACCEPT events, so there are "+
+		"no ACCEPT flow lines or CloudWatch events. Any other value makes the agent exit at startup").NoOptDefVal = "true"
 	fs.BoolVar(&cfg.EnableCloudWatchLogs, flagEnableCloudWatchLogs, false, "If enabled, policy decision logs will be streamed to CloudWatch, requires \"enable-policy-event-logs=true\"")
 	fs.BoolVar(&cfg.EnableIPv6, flagEnableIPv6, false, "If enabled, Network Policy agent will operate in IPv6 mode")
 	fs.BoolVar(&cfg.EnableNetworkPolicy, flagEnableNetworkPolicy, false, "If enabled, Network Policy agent will initialize BPF maps and start reconciler")
@@ -102,3 +115,67 @@ func (cfg *ControllerConfig) ValidControllerFlags() error {
 	}
 	return nil
 }
+
+// ParseArgs parses the agent's command-line arguments (without the program name) into fs
+// and returns any arguments left after the flags.
+//
+// It fails when a bare --enable-policy-event-logs is followed by a separate word, as in
+// "--enable-policy-event-logs deny-only". pflag would read that as true and leave the word
+// as a positional argument, so the agent would log ACCEPT and DENY instead of what was
+// asked for. Other leftover arguments are returned, not rejected, so the caller can warn
+// without failing deployments that pass them today.
+func ParseArgs(fs *pflag.FlagSet, args []string) ([]string, error) {
+	bare := "--" + flagEnablePolicyEventLogs
+	for i, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == bare && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			return nil, fmt.Errorf("%s needs its value after =: use %s=%s, not a separate argument", bare, bare, args[i+1])
+		}
+	}
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	return fs.Args(), nil
+}
+
+// policyEventLogsValue is the value of --enable-policy-event-logs. It accepts every
+// value a bool flag accepts (strconv.ParseBool) and also "deny-only", which turns logging
+// on for DENY events only. Any other value is a flag parse error, so the agent exits
+// at startup instead of guessing what a typo meant.
+type policyEventLogsValue struct {
+	enable   *bool
+	denyOnly *bool
+}
+
+func newPolicyEventLogsValue(enable, denyOnly *bool) *policyEventLogsValue {
+	*enable, *denyOnly = false, false
+	return &policyEventLogsValue{enable: enable, denyOnly: denyOnly}
+}
+
+func (v *policyEventLogsValue) Set(s string) error {
+	if strings.EqualFold(s, policyEventLogsDenyOnly) {
+		*v.enable, *v.denyOnly = true, true
+		return nil
+	}
+	enable, err := strconv.ParseBool(s)
+	if err != nil {
+		return fmt.Errorf("%q is not a valid value, use true, false or %s", s, policyEventLogsDenyOnly)
+	}
+	*v.enable, *v.denyOnly = enable, false
+	return nil
+}
+
+func (v *policyEventLogsValue) String() string {
+	switch {
+	case *v.denyOnly:
+		return policyEventLogsDenyOnly
+	case *v.enable:
+		return "true"
+	default:
+		return "false"
+	}
+}
+
+func (v *policyEventLogsValue) Type() string { return "string" }

@@ -107,12 +107,11 @@ func prometheusRegister() {
 }
 
 // NewPolicyEndpointsReconciler constructs new PolicyEndpointReconciler
-func NewPolicyEndpointsReconciler(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient, enableIPv6 bool) *PolicyEndpointsReconciler {
+func NewPolicyEndpointsReconciler(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient) *PolicyEndpointsReconciler {
 	r := &PolicyEndpointsReconciler{
 		k8sClient:        k8sClient,
 		nodeIP:           nodeIP,
 		ebpfClient:       ebpfClient,
-		enableIPv6:       enableIPv6,
 		trackerStartTime: time.Now(),
 	}
 
@@ -146,7 +145,6 @@ type PolicyEndpointsReconciler struct {
 	networkPolicyToPodIdentifierMap sync.Map
 	//BPF Client instance
 	ebpfClient ebpf.BpfClient
-	enableIPv6 bool
 }
 
 //+kubebuilder:rbac:groups=networking.k8s.aws,resources=policyendpoints,verbs=get;list;watch
@@ -155,7 +153,7 @@ type PolicyEndpointsReconciler struct {
 func (r *PolicyEndpointsReconciler) Reconcile(ctx context.Context, req EndpointRequest) (ctrl.Result, error) {
 	log().Infof("Received a new reconcile request %v", req)
 	if err := r.reconcile(ctx, req); err != nil {
-		log().Errorf("Reconcile error: %v", err)
+		log().Errorf("Reconcile error for %v: %v", req, err)
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
@@ -301,7 +299,7 @@ func (r *PolicyEndpointsReconciler) updatePolicyEnforcementStatusForPods(ctx con
 
 func (r *PolicyEndpointsReconciler) reconcilePolicyEndpoint(ctx context.Context,
 	policyEndpoint *policyk8sawsv1.PolicyEndpoint) error {
-	log().Infof("Processing Policy Endpoint  Name: %s Namespace %s", policyEndpoint.Name, policyEndpoint.Namespace)
+	log().Debugf("Processing Policy Endpoint  Name: %s Namespace %s", policyEndpoint.Name, policyEndpoint.Namespace)
 	start := time.Now()
 
 	// Identify pods local to the node. PolicyEndpoint resource will include `HostIP` field and
@@ -352,20 +350,18 @@ func (r *PolicyEndpointsReconciler) reconcilePolicyEndpoint(ctx context.Context,
 			continue
 		}
 
+		// DEFAULT_ALLOW for an empty direction lets the namespace tier return PASS so Baseline can deny.
+		ingressState := ebpf.POLICIES_APPLIED
 		if len(ingressRules) == 0 && !isIngressIsolated {
-			//Add allow-all entry to Ingress rule set
-			log().Info("No Ingress rules and no ingress isolation - Appending catch all entry")
-			r.addCatchAllEntry(&ingressRules)
+			ingressState = ebpf.DEFAULT_ALLOW
 		}
-
+		egressState := ebpf.POLICIES_APPLIED
 		if len(egressRules) == 0 && !isEgressIsolated {
-			//Add allow-all entry to Egress rule set
-			log().Info("No Egress rules and no egress isolation - Appending catch all entry")
-			r.addCatchAllEntry(&egressRules)
+			egressState = ebpf.DEFAULT_ALLOW
 		}
 
 		// Setup/configure eBPF probes/maps for local pods
-		result, err := r.configureeBPFProbes(podIdentifier, targetPods, ingressRules, egressRules)
+		result, err := r.configureeBPFProbes(podIdentifier, targetPods, ingressRules, egressRules, ingressState, egressState)
 		switch {
 		case err != nil:
 			// Checked before the skip case: a skip travels in result, not in err, so a real
@@ -523,7 +519,8 @@ type probeConfigResult struct {
 }
 
 func (r *PolicyEndpointsReconciler) configureeBPFProbes(podIdentifier string,
-	targetPods []npatypes.Pod, ingressRules, egressRules []fwrp.EbpfFirewallRules) (probeConfigResult, error) {
+	targetPods []npatypes.Pod, ingressRules, egressRules []fwrp.EbpfFirewallRules,
+	ingressState, egressState int) (probeConfigResult, error) {
 	attached, configureProbesErr := attachProbesForIdentifier(r.ebpfClient, podIdentifier, targetPods)
 	result := probeConfigResult{skipped: attached.skipped}
 
@@ -536,7 +533,7 @@ func (r *PolicyEndpointsReconciler) configureeBPFProbes(podIdentifier string,
 		return result, configureProbesErr
 	}
 
-	if err := r.updateeBPFMaps(podIdentifier, ingressRules, egressRules, ebpf.POLICIES_APPLIED); err != nil {
+	if err := r.updateeBPFMaps(podIdentifier, ingressRules, egressRules, ingressState, egressState); err != nil {
 		return result, errors.Join(configureProbesErr, fmt.Errorf("map updates failed for podIdentifier %s: %w", podIdentifier, err))
 	}
 	result.programmed = true
@@ -576,7 +573,7 @@ func (r *PolicyEndpointsReconciler) cleanupPod(ctx context.Context, targetPod np
 		log().Infof("No entry in podIdentifierToPolicyEndpointMap for podIdentifier: %s. Restoring pod_state to baseline, networkPolicyMode: %s",
 			podIdentifier, r.GeteBPFClient().GetNetworkPolicyMode())
 
-		if err := r.updateeBPFMaps(podIdentifier, nil, nil, state); err != nil {
+		if err := r.updateeBPFMaps(podIdentifier, nil, nil, state, state); err != nil {
 			// No policy tracks this pod anymore, but the baseline pod_state write failed.
 			// Returning the error propagates it up to Reconcile, so controller-runtime
 			// requeues and retries the baseline restore. This matters because a pod with no
@@ -610,35 +607,61 @@ func (r *PolicyEndpointsReconciler) cleanupPod(ctx context.Context, targetPod np
 		}
 
 		log().Infof("No active policies. Updating pod_state map for podIdentifier: %s networkPolicyMode: %s", podIdentifier, r.GeteBPFClient().GetNetworkPolicyMode())
-		if err = r.updateeBPFMaps(podIdentifier, ingressRules, egressRules, state); err != nil {
+		if err = r.updateeBPFMaps(podIdentifier, ingressRules, egressRules, state, state); err != nil {
 			return false, fmt.Errorf("apply baseline state for podIdentifier %s: %w", podIdentifier, err)
 		}
 	} else {
-		// We've additional PolicyEndpoint resources configured against this pod
-		// Update the Maps and move on
 		log().Infof("Active policies against this pod. Skip Detaching probes and Update Maps... ")
+		ingressState := ebpf.POLICIES_APPLIED
 		if noActiveIngressPolicies {
-			// Add an allow-all entry to ingress rule set so ingress traffic
-			// isn't dropped by the eBPF dataplane.
-			log().Info("No Ingress rules and no ingress isolation - Appending catch all entry")
-			r.addCatchAllEntry(&ingressRules)
+			ingressState = ebpf.DEFAULT_ALLOW
 		}
+		egressState := ebpf.POLICIES_APPLIED
 		if noActiveEgressPolicies {
-			// Add an allow-all entry to egress rule set so egress traffic
-			// isn't dropped by the eBPF dataplane. Without this, egress_map
-			// ends up not having the catch all rule while pod_state_map stays
-			// at POLICIES_APPLIED and the eBPF dataplane drops all egress traffic.
-			log().Info("No Egress rules and no egress isolation - Appending catch all entry")
-			r.addCatchAllEntry(&egressRules)
+			egressState = ebpf.DEFAULT_ALLOW
 		}
 
-		if err = r.updateeBPFMaps(podIdentifier, ingressRules, egressRules, ebpf.POLICIES_APPLIED); err != nil {
+		if err = r.updateeBPFMaps(podIdentifier, ingressRules, egressRules, ingressState, egressState); err != nil {
 			return false, fmt.Errorf("apply remaining policies for podIdentifier %s: %w", podIdentifier, err)
 		}
 	}
 
 	// Both arms above write a map, so reaching here means cleanup did real work.
 	return true, nil
+}
+
+// targetGroupKey scopes a group to the policy that produced it. A group key is a content hash of
+// the resolved ports, so two policies selecting the same pods can produce the same key for
+// different pods, and a set keyed by the group alone would let one policy's group admit the other's.
+func targetGroupKey(parentNP, targetGroup string) string {
+	return parentNP + "/" + targetGroup
+}
+
+// podIdentifierTargetGroups returns the groups this podIdentifier belongs to, each scoped to its
+// parent policy. A pod belongs to a group when a PolicyEndpoint carrying that group lists it. An
+// empty result means the pod only appears in ungrouped PolicyEndpoints, which is every cluster
+// whose controller does not group and every policy whose pods agree on their named ports.
+func (r *PolicyEndpointsReconciler) podIdentifierTargetGroups(ctx context.Context,
+	refs []utils.PolicyEndpointRef, podIdentifier, resourceNamespace string) map[string]struct{} {
+	groups := make(map[string]struct{})
+	pe := &policyk8sawsv1.PolicyEndpoint{}
+	for _, ref := range refs {
+		peNamespacedName := types.NamespacedName{Name: ref.Name, Namespace: resourceNamespace}
+		if err := r.k8sClient.Get(ctx, peNamespacedName, pe, client.UnsafeDisableDeepCopy); err != nil {
+			continue
+		}
+		// Same guard as the rule loop: the name may have been reused under another parent.
+		if pe.Spec.TargetGroup == "" || pe.Spec.PolicyRef.Name != ref.Parent {
+			continue
+		}
+		for _, p := range pe.Spec.PodSelectorEndpoints {
+			if utils.GetPodIdentifier(p.Name, p.Namespace) == podIdentifier {
+				groups[targetGroupKey(pe.Spec.PolicyRef.Name, pe.Spec.TargetGroup)] = struct{}{}
+				break
+			}
+		}
+	}
+	return groups
 }
 
 func (r *PolicyEndpointsReconciler) deriveIngressAndEgressFirewallRules(ctx context.Context,
@@ -648,8 +671,12 @@ func (r *PolicyEndpointsReconciler) deriveIngressAndEgressFirewallRules(ctx cont
 	currentPE := &policyk8sawsv1.PolicyEndpoint{}
 
 	if policyEndpointList, ok := r.podIdentifierToPolicyEndpointMap.Load(podIdentifier); ok {
-		log().Infof("Total number of PolicyEndpoint resources for podIdentifier %s are %d", podIdentifier, len(policyEndpointList.([]utils.PolicyEndpointRef)))
-		for _, ref := range policyEndpointList.([]utils.PolicyEndpointRef) {
+		refs := policyEndpointList.([]utils.PolicyEndpointRef)
+		log().Infof("Total number of PolicyEndpoint resources for podIdentifier %s are %d", podIdentifier, len(refs))
+		// Derived fresh every time rather than tracked, so a stale map entry for a group this pod
+		// has since left cannot contribute rules.
+		targetGroups := r.podIdentifierTargetGroups(ctx, refs, podIdentifier, resourceNamespace)
+		for _, ref := range refs {
 			peNamespacedName := types.NamespacedName{
 				Name:      ref.Name,
 				Namespace: resourceNamespace,
@@ -670,6 +697,17 @@ func (r *PolicyEndpointsReconciler) deriveIngressAndEgressFirewallRules(ctx cont
 			if isDeleteFlow && ref.Parent == parentNP {
 				log().Debugf("PE belongs to same NP. Ignore and move on since it's a delete flow parentNP %s currentPE %s", parentNP, ref.Name)
 				continue
+			}
+
+			// A grouped PolicyEndpoint carries the rules of one resolved-port group and applies
+			// only to that group's pods, matched within its own policy. Ungrouped ones always
+			// apply, so a controller that does not set the field behaves exactly as before.
+			if currentPE.Spec.TargetGroup != "" {
+				if _, ok := targetGroups[targetGroupKey(currentPE.Spec.PolicyRef.Name, currentPE.Spec.TargetGroup)]; !ok {
+					log().Debugf("Skipping PE %s: target group %s of policy %s does not contain podIdentifier %s",
+						ref.Name, currentPE.Spec.TargetGroup, currentPE.Spec.PolicyRef.Name, podIdentifier)
+					continue
+				}
 			}
 
 			// currentPE is shared with the informer cache (UnsafeDisableDeepCopy). slices.Clip
@@ -736,14 +774,35 @@ func (r *PolicyEndpointsReconciler) deriveDefaultPodIsolation(policyEndpoint *po
 }
 
 func (r *PolicyEndpointsReconciler) updateeBPFMaps(podIdentifier string,
-	ingressRules, egressRules []fwrp.EbpfFirewallRules, state int) error {
+	ingressRules, egressRules []fwrp.EbpfFirewallRules, ingressState, egressState int) error {
 
 	// Map Update should only happen once for those that share the same Map
-	if err := r.ebpfClient.UpdateEbpfMaps(podIdentifier, ingressRules, egressRules); err != nil {
-		return fmt.Errorf("update ingress/egress maps for podIdentifier %s: %w", podIdentifier, err)
+	if refreshErr := r.ebpfClient.UpdateEbpfMaps(podIdentifier, ingressRules, egressRules); refreshErr != nil {
+		// Fail closed. BulkRefresh carries on past failed inserts and still sweeps stale
+		// entries, so the map may now hold only part of the new rules. A direction meant to
+		// be enforced is pinned to POLICIES_APPLIED so lookup misses deny until the requeue
+		// succeeds; left at DEFAULT_ALLOW, every miss would be allowed instead. Directions
+		// without rules are not written.
+		pinIngress := ingressState == ebpf.POLICIES_APPLIED
+		pinEgress := egressState == ebpf.POLICIES_APPLIED
+		refreshErr = fmt.Errorf("update ingress/egress maps for podIdentifier %s: %w", podIdentifier, refreshErr)
+		if pinIngress || pinEgress {
+			if err := r.ebpfClient.UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, pinIngress, pinEgress); err != nil {
+				return errors.Join(refreshErr, fmt.Errorf("pin pod_state to POLICIES_APPLIED for podIdentifier %s: %w", podIdentifier, err))
+			}
+		}
+		// The cluster-policy key is seeded on the success path below. Without it the dataplane
+		// drops every packet as ERROR_TIER, including node-IP traffic that POLICIES_APPLIED
+		// allows, so seed it here too before returning the error.
+		if err := r.ebpfClient.CreatePodStateEbpfEntryIfNotExists(podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ebpf.DEFAULT_ALLOW); err != nil {
+			return errors.Join(refreshErr, fmt.Errorf("seed cluster-policy pod_state for podIdentifier %s: %w", podIdentifier, err))
+		}
+		return refreshErr
 	}
 
-	if err := r.GeteBPFClient().UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, state, true, true); err != nil {
+	// pod_state is written after the rule refresh so an established flow is re-evaluated against
+	// the new rules, not the old ones, when its conntrack value stops matching.
+	if err := ebpf.WritePodState(r.ebpfClient, podIdentifier, ebpf.POD_STATE_MAP_KEY, ingressState, egressState); err != nil {
 		return fmt.Errorf("update pod_state map for podIdentifier %s: %w", podIdentifier, err)
 	}
 
@@ -767,7 +826,7 @@ func (r *PolicyEndpointsReconciler) deriveTargetPodsForParentNP(ctx context.Cont
 		return pe.Name
 	})
 
-	log().Infof("Parent NP resource: Name: %s Total PEs for Parent NP: Count: %d", parentNP, len(parentPEList))
+	log().Debugf("Parent NP resource: Name: %s Total PEs for Parent NP: Count: %d", parentNP, len(parentPEList))
 
 	// Gather the pods (local to the node) this policy's rules were applied to in previous
 	// reconciles, from every one of the parent's slices -- not just the reconciled one -- so a
@@ -795,9 +854,9 @@ func (r *PolicyEndpointsReconciler) deriveTargetPodsForParentNP(ctx context.Cont
 		log().Infof("No PEs left: number of pods to cleanup - %d", len(podsToBeCleanedUp))
 	} else {
 		for _, currentPE := range parentPEObjects {
-			log().Infof("Processing PE Name %s", currentPE.Name)
+			log().Debugf("Processing PE Name %s", currentPE.Name)
 			localTargetPods, localTargetPodIdentifiers, clusterWideTargetPodIdentifiers := r.deriveTargetPods(ctx, &currentPE, parentNP, parentPEList)
-			log().Infof("Adding to current targetPods Total pods: %d", len(localTargetPods))
+			log().Debugf("Adding to current targetPods Total pods: %d", len(localTargetPods))
 			targetPods = append(targetPods, localTargetPods...)
 			for podIdentifier := range localTargetPodIdentifiers {
 				podIdentifiers[podIdentifier] = true
@@ -858,7 +917,7 @@ func (r *PolicyEndpointsReconciler) deriveTargetPods(ctx context.Context,
 			continue
 		}
 		if string(pod.PodIP) == string(pod.HostIP) {
-			log().Infof("Skipping hostNetwork pod: name: %s namespace: %s (PodIP == HostIP: %s)",
+			log().Debugf("Skipping hostNetwork pod: name: %s namespace: %s (PodIP == HostIP: %s)",
 				pod.Name, pod.Namespace, pod.PodIP)
 			continue
 		}
@@ -867,7 +926,7 @@ func (r *PolicyEndpointsReconciler) deriveTargetPods(ctx context.Context,
 		if nodeIP.Equal(net.ParseIP(string(pod.HostIP))) {
 			targetPods = append(targetPods, npatypes.Pod{NamespacedName: types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, PodIP: pod.PodIP})
 			podIdentifiers[podIdentifier] = true
-			log().Infof("Found a matching Pod: name: %s namespace: %s podIdentifier: %s", pod.Name, pod.Namespace, podIdentifier)
+			log().Debugf("Found a matching Pod: name: %s namespace: %s podIdentifier: %s", pod.Name, pod.Namespace, podIdentifier)
 		}
 		utils.UpdatePodIdentifierToPolicyEndpointMap(&r.podIdentifierToPolicyEndpointMap, &r.podIdentifierToPolicyEndpointMapMutex, podIdentifier, parentNP, parentPEList)
 	}
@@ -876,20 +935,6 @@ func (r *PolicyEndpointsReconciler) deriveTargetPods(ctx context.Context,
 			otherNamespaceEntries, policyEndpoint.Namespace, policyEndpoint.Name, firstOtherNamespaceEntry)
 	}
 	return targetPods, podIdentifiers, clusterwidePodIdentifiers
-}
-
-func (r *PolicyEndpointsReconciler) addCatchAllEntry(firewallRules *[]fwrp.EbpfFirewallRules) {
-	//Add allow-all entry to firewall rule set
-	var catchAllCIDR string
-	if r.enableIPv6 {
-		catchAllCIDR = "::/0"
-	} else {
-		catchAllCIDR = "0.0.0.0/0"
-	}
-	*firewallRules = append(*firewallRules,
-		fwrp.EbpfFirewallRules{
-			IPCidr: policyk8sawsv1.NetworkAddress(catchAllCIDR),
-		})
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -939,30 +984,25 @@ func (r *PolicyEndpointsReconciler) GeteBPFClient() ebpf.BpfClient {
 }
 
 func (r *PolicyEndpointsReconciler) DeriveFireWallRulesPerPodIdentifier(podIdentifier string, podNamespace string) ([]fwrp.EbpfFirewallRules,
-	[]fwrp.EbpfFirewallRules, error) {
+	[]fwrp.EbpfFirewallRules, int, int, error) {
 
 	ingressRules, egressRules, isIngressIsolated, isEgressIsolated, err := r.deriveIngressAndEgressFirewallRules(context.Background(), podIdentifier,
 		podNamespace, "", false)
 	if err != nil {
 		log().Errorf("Error deriving firewall rules: %v", err)
-		return ingressRules, egressRules, nil
+		return nil, nil, ebpf.DEFAULT_ALLOW, ebpf.DEFAULT_ALLOW, err
 	}
 
+	ingressState := ebpf.POLICIES_APPLIED
 	if len(ingressRules) == 0 && !isIngressIsolated {
-		// No active ingress rules for this pod, but we only should land here
-		// if there are active egress rules. So, we need to add an allow-all entry to ingress rule set
-		log().Info("No Ingress rules and no ingress isolation - Appending catch all entry")
-		r.addCatchAllEntry(&ingressRules)
+		ingressState = ebpf.DEFAULT_ALLOW
 	}
-
+	egressState := ebpf.POLICIES_APPLIED
 	if len(egressRules) == 0 && !isEgressIsolated {
-		// No active egress rules for this pod but we only should land here
-		// if there are active ingress rules. So, we need to add an allow-all entry to egress rule set
-		log().Info("No Egress rules and no egress isolation - Appending catch all entry")
-		r.addCatchAllEntry(&egressRules)
+		egressState = ebpf.DEFAULT_ALLOW
 	}
 
-	return ingressRules, egressRules, nil
+	return ingressRules, egressRules, ingressState, egressState, nil
 }
 
 func (r *PolicyEndpointsReconciler) ArePoliciesAvailableInLocalCache(podIdentifier string) bool {

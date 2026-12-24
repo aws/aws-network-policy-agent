@@ -17,22 +17,16 @@ limitations under the License.
 package main
 
 import (
-	"context"
-	"errors"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
-	"time"
 
-	cnirpc "github.com/aws/amazon-vpc-cni-k8s/rpc"
 	"github.com/aws/aws-network-policy-agent/pkg/ebpf"
 	"github.com/aws/aws-network-policy-agent/pkg/rpc"
 	"github.com/aws/aws-network-policy-agent/pkg/rpcclient"
-	"github.com/aws/aws-network-policy-agent/pkg/utils"
 	"github.com/aws/aws-network-policy-agent/pkg/utils/imds"
 	"github.com/aws/aws-network-policy-agent/pkg/version"
 	"github.com/samber/lo"
-	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/aws/aws-network-policy-agent/pkg/logger"
 
@@ -69,7 +63,7 @@ func init() {
 func main() {
 	initLogger := logger.New("info", "", logger.DEFAULT_LOG_FILE_MAX_SIZE, logger.DEFAULT_LOG_FILE_MAX_BACKUPS)
 
-	ctrlConfig, err := loadControllerConfig()
+	ctrlConfig, extraArgs, err := loadControllerConfig()
 	if err != nil {
 		initLogger.Errorf("unable to load policy endpoint controller config %v", err)
 		os.Exit(1)
@@ -79,6 +73,9 @@ func main() {
 	// Errorf, which writes out the buffered lines itself.
 	defer logger.Sync()
 	log.Infof("Starting network policy agent: %s, log level: %s", version.String(), ctrlConfig.LogLevel)
+	if len(extraArgs) > 0 {
+		log.Warnf("Ignoring unexpected command-line arguments %q", extraArgs)
+	}
 
 	ctrl.SetLogger(logger.GetControllerRuntimeLogger())
 	if ctrlConfig.EnableProfiling {
@@ -119,14 +116,14 @@ func main() {
 			nodeIP = lo.Must1(imds.GetMetaData("ipv6"))
 		}
 
-		npMode, isMultiNICEnabled := lo.Must2(getNetworkPolicyConfigsFromIpamd(ctx, log))
+		npMode, isMultiNICEnabled := lo.Must2(rpcclient.GetNetworkPolicyConfigsWithRetry(ctx, log, LOCAL_IPAMD_ADDRESS))
 
 		ebpfClient := lo.Must1(ebpf.NewBpfClient(ctx, nodeIP, ctrlConfig.EnablePolicyEventLogs, ctrlConfig.EnableCloudWatchLogs,
 			ctrlConfig.EnableIPv6, ctrlConfig.ConntrackCacheCleanupPeriod, ctrlConfig.ConntrackCacheTableSize, npMode, isMultiNICEnabled, ctrlConfig.LogLevel,
-			ctrlConfig.EnableTCPResetOnDeny))
+			ctrlConfig.EnableTCPResetOnDeny, ctrlConfig.PolicyEventLogsDenyOnly))
 		ebpfClient.ReAttachEbpfProbes()
 
-		policyEndpointController = controllers.NewPolicyEndpointsReconciler(mgr.GetClient(), nodeIP, ebpfClient, ctrlConfig.EnableIPv6)
+		policyEndpointController = controllers.NewPolicyEndpointsReconciler(mgr.GetClient(), nodeIP, ebpfClient)
 
 		if err = policyEndpointController.SetupWithManager(ctx, mgr); err != nil {
 			log.Errorf("unable to create controller PolicyEndpoints %v", err)
@@ -198,41 +195,17 @@ func main() {
 
 }
 
-// loadControllerConfig loads the controller configuration
-func loadControllerConfig() (config.ControllerConfig, error) {
+// loadControllerConfig loads the controller configuration. It also returns any
+// command-line arguments left after the flags, which main logs and otherwise ignores.
+func loadControllerConfig() (config.ControllerConfig, []string, error) {
 	controllerConfig := config.ControllerConfig{}
 	fs := pflag.NewFlagSet("", pflag.ExitOnError)
 	controllerConfig.BindFlags(fs)
 
-	if err := fs.Parse(os.Args); err != nil {
-		return controllerConfig, err
-	}
-
-	return controllerConfig, nil
-}
-
-func getNetworkPolicyConfigsFromIpamd(ctx context.Context, log logger.Logger) (string, bool, error) {
-	log.Infof("Trying to establish GRPC connection to ipamd at %s", LOCAL_IPAMD_ADDRESS)
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	grpcConn, err := rpcclient.New().Dial(ctx, LOCAL_IPAMD_ADDRESS, rpcclient.GetDefaultServiceRetryConfig(), rpcclient.GetInsecureConnectionType(), rpcclient.GetFastReconnectParams())
+	extra, err := config.ParseArgs(fs, os.Args[1:])
 	if err != nil {
-		log.Errorf("Failed to connect to ipamd at %s: %v", LOCAL_IPAMD_ADDRESS, err)
-		return "", false, err
+		return controllerConfig, nil, err
 	}
-	defer grpcConn.Close()
 
-	ipamd := cnirpc.NewConfigServerBackendClient(grpcConn)
-	resp, err := ipamd.GetNetworkPolicyConfigs(ctx, &emptypb.Empty{})
-	if err != nil {
-		log.Errorf("Failed to get network policy configs %v", err)
-		return "", false, err
-	}
-	log.Infof("Connected to ipamd at %s. NetworkPolicyMode: %s MultiNICEnabled: %v", LOCAL_IPAMD_ADDRESS, resp.NetworkPolicyMode, resp.MultiNICEnabled)
-	if !utils.IsValidNetworkPolicyEnforcingMode(resp.NetworkPolicyMode) {
-		err = errors.New("Invalid Network Policy Mode")
-		log.Errorf("Invalid Network Policy Mode from ipamd %s error: %v", resp.NetworkPolicyMode, err)
-		return "", false, err
-	}
-	return resp.NetworkPolicyMode, resp.MultiNICEnabled, nil
+	return controllerConfig, extra, nil
 }

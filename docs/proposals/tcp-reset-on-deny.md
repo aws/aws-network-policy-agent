@@ -46,7 +46,7 @@ With the flag on, the NLB counted 599,765 target resets and 0 of its own, so eve
 ### Non-Goals
 
 - **Protocols other than TCP.** Denied UDP, SCTP and ICMP keep being dropped. This change covers TCP, where we measured the problem. Whether an ICMP "administratively prohibited" reply would free EC2's entry for a UDP flow is untested, and could be a follow-up.
-- **TCP packets other than a bare SYN.** Other denied TCP packets (stray ACKs, data on a flow a policy no longer allows) keep being dropped. Only a SYN opens a connection, so only a SYN leaves a half-open entry. SYNs with IP options or IPv6 extension headers are also dropped as today, since the programs don't parse them.
+- **TCP packets other than a bare SYN.** Other denied TCP packets (stray ACKs, data on a flow a policy no longer allows) keep being dropped. Only a SYN opens a connection, so only a SYN leaves a half-open entry. SYNs with IP options or IPv6 extension headers are also dropped as today, since the RST path doesn't parse them.
 - **Allowed traffic.** Allowed traffic alone can still fill an instance's allowance. This change doesn't affect that.
 - **Rate limiting the RSTs sent.**
 

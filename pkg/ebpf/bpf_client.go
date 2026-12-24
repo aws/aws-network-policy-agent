@@ -37,21 +37,25 @@ import (
 )
 
 var (
-	TC_INGRESS_BINARY                                = "tc.v4ingress.bpf.o"
-	TC_EGRESS_BINARY                                 = "tc.v4egress.bpf.o"
-	TC_V6_INGRESS_BINARY                             = "tc.v6ingress.bpf.o"
-	TC_V6_EGRESS_BINARY                              = "tc.v6egress.bpf.o"
-	EVENTS_BINARY                                    = "v4events.bpf.o"
-	EVENTS_V6_BINARY                                 = "v6events.bpf.o"
-	AWS_CONNTRACK_MAP                                = "aws_conntrack_map"
-	AWS_EVENTS_MAP                                   = "policy_events"
-	EKS_CLI_BINARY                                   = "aws-eks-na-cli"
-	EKS_V6_CLI_BINARY                                = "aws-eks-na-cli-v6"
-	hostBinaryPath                                   = "/host/opt/cni/bin/"
-	IPv4_HOST_MASK                                   = "/32"
-	IPv6_HOST_MASK                                   = "/128"
-	CONNTRACK_MAP_PIN_PATH                           = "/sys/fs/bpf/globals/aws/maps/global_aws_conntrack_map"
-	POLICY_EVENTS_MAP_PIN_PATH                       = "/sys/fs/bpf/globals/aws/maps/global_policy_events"
+	TC_INGRESS_BINARY          = "tc.v4ingress.bpf.o"
+	TC_EGRESS_BINARY           = "tc.v4egress.bpf.o"
+	TC_V6_INGRESS_BINARY       = "tc.v6ingress.bpf.o"
+	TC_V6_EGRESS_BINARY        = "tc.v6egress.bpf.o"
+	EVENTS_BINARY              = "v4events.bpf.o"
+	EVENTS_V6_BINARY           = "v6events.bpf.o"
+	AWS_CONNTRACK_MAP          = "aws_conntrack_map"
+	AWS_EVENTS_MAP             = "policy_events"
+	EKS_CLI_BINARY             = "aws-eks-na-cli"
+	EKS_V6_CLI_BINARY          = "aws-eks-na-cli-v6"
+	hostBinaryPath             = "/host/opt/cni/bin/"
+	IPv4_HOST_MASK             = "/32"
+	IPv6_HOST_MASK             = "/128"
+	CONNTRACK_MAP_PIN_PATH     = "/sys/fs/bpf/globals/aws/maps/global_aws_conntrack_map"
+	POLICY_EVENTS_MAP_PIN_PATH = "/sys/fs/bpf/globals/aws/maps/global_policy_events"
+	// Values of struct tc_config.policy_event_scope; must match the datapath
+	// (POLICY_EVENT_SCOPE_DENY in pkg/ebpf/c/policy_events.h).
+	POLICY_EVENT_SCOPE_ALL           uint32          = 0
+	POLICY_EVENT_SCOPE_DENY          uint32          = 1
 	CATCH_ALL_PROTOCOL               corev1.Protocol = "ANY_IP_PROTOCOL"
 	POD_VETH_PREFIX                                  = "eni"
 	POLICIES_APPLIED                                 = 0
@@ -186,12 +190,25 @@ type BPFContext struct {
 	conntrackMapInfo goebpfmaps.BpfMap
 }
 
+// policyEventDatapathScope returns the value to write to the policy events
+// scope map and the startup log line. ACCEPT events are skipped in the
+// datapath when --enable-policy-event-logs=deny-only is set, or when nothing in the
+// agent consumes them (the log level is above debug).
+func policyEventDatapathScope(denyOnly, acceptConsumed bool) (uint32, string) {
+	switch {
+	case denyOnly:
+		return POLICY_EVENT_SCOPE_DENY, "Policy event logs scope: deny (ACCEPT events are not emitted)"
+	case !acceptConsumed:
+		return POLICY_EVENT_SCOPE_DENY, "Policy event logs scope: all (ACCEPT events are not emitted: log level is above debug)"
+	default:
+		return POLICY_EVENT_SCOPE_ALL, "Policy event logs scope: all"
+	}
+}
+
 func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, enableCloudWatchLogs bool,
 	enableIPv6 bool, conntrackTTL int, conntrackTableSize int, networkPolicyMode string, isMultiNICEnabled bool, logLevel string,
-	enableTCPResetOnDeny bool) (*bpfClient, error) {
+	enableTCPResetOnDeny bool, policyEventsDenyOnly bool) (*bpfClient, error) {
 	var conntrackMap goebpfmaps.BpfMap
-	var policyEventsDropCountMap goebpfmaps.BpfMap
-	var policyEventsDropCountMapPresent bool
 
 	ebpfClient := &bpfClient{
 		// Maps PolicyEndpoint resource to it's eBPF context
@@ -331,10 +348,6 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 			if mapName == AWS_EVENTS_MAP {
 				eventBufferFD = int(mapInfo.MapFD)
 			}
-			if mapName == AWS_EVENTS_DROP_COUNT_MAP {
-				policyEventsDropCountMap = mapInfo
-				policyEventsDropCountMapPresent = true
-			}
 		}
 	}
 
@@ -352,13 +365,20 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 
 	// Every TC program references the shared maps, so they must exist before
 	// the deferred ct-deny probe below and before any pod's program loads.
-	tcConfigMap, err := ebpfClient.loadTCSharedMaps(eventsUpdateRequired || reloadTCSharedMaps)
+	tcConfigMap, dropCountMap, err := ebpfClient.loadTCSharedMaps(eventsUpdateRequired || reloadTCSharedMaps)
 	if err != nil {
 		log().Errorf("Unable to load %s. Required for policy enforcement, exiting..error: %v", TC_SHARED_BINARY, err)
 		sdkAPIErr.WithLabelValues("LoadBpfFile-TCShared").Inc()
 		return nil, err
 	}
-	if err := writeTCConfig(tcConfigMap, enableTCPResetOnDeny); err != nil {
+	// The scope comes from the flag and the log level and is written on every start.
+	// With event logs off nothing reads the ring, so the scope is 'deny': no ACCEPT
+	// events are written, and a stale 'all' from an earlier start is cleared.
+	policyEventScope, scopeMsg := POLICY_EVENT_SCOPE_DENY, "Policy event logs disabled: ACCEPT events are not emitted"
+	if enablePolicyEventLogs {
+		policyEventScope, scopeMsg = policyEventDatapathScope(policyEventsDenyOnly, events.AcceptEventsConsumed(policyEventsDenyOnly))
+	}
+	if err := writeTCConfig(tcConfigMap, enableTCPResetOnDeny, policyEventScope); err != nil {
 		log().Errorf("Unable to write the TC programs' config, exiting..error: %v", err)
 		sdkAPIErr.WithLabelValues("UpdateMapEntry-TCConfig").Inc()
 		return nil, err
@@ -381,16 +401,12 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 	log().Info("Initialized Conntrack client")
 
 	if enablePolicyEventLogs {
+		log().Info(scopeMsg)
 		// Export the kernel's failed-DENY-write counter. Read only at /metrics
 		// scrape time on the existing controller-runtime registry; no new
-		// listener. Non-fatal if the map is absent.
-		dropMap, haveDropMap := ebpfClient.resolveGlobalMap(policyEventsDropCountMap, policyEventsDropCountMapPresent, POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH)
-		if haveDropMap {
-			registerRingbufDropMetrics(dropMap)
-		} else {
-			log().Warn("Policy events drop count map not found; ring buffer DENY drop metric disabled")
-		}
-		err = events.ConfigurePolicyEventsLogging(enableCloudWatchLogs, eventBufferFD, enableIPv6)
+		// listener.
+		registerRingbufDropMetrics(dropCountMap)
+		err = events.ConfigurePolicyEventsLogging(enableCloudWatchLogs, eventBufferFD, enableIPv6, policyEventsDenyOnly)
 		if err != nil {
 			log().Errorf("unable to initialize event buffer for Policy event exiting..error: %v", err)
 			sdkAPIErr.WithLabelValues("ConfigurePolicyEventsLogging").Inc()
@@ -570,7 +586,7 @@ func binaryChanged(binary, hostBinaryPath string) bool {
 // tcSharedMapsPinned reports whether both shared maps are pinned. If not,
 // loadTCSharedMaps creates both again.
 func tcSharedMapsPinned() bool {
-	for _, pinPath := range []string{TC_CONFIG_MAP_PIN_PATH, TCP_RESET_PENDING_MAP_PIN_PATH} {
+	for _, pinPath := range []string{TC_CONFIG_MAP_PIN_PATH, TCP_RESET_PENDING_MAP_PIN_PATH, POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH} {
 		if _, err := os.Stat(pinPath); err != nil {
 			return false
 		}
@@ -1069,15 +1085,9 @@ func (l *bpfClient) attachIngressBPFProbe(hostVethName string, podIdentifier str
 	}
 
 	log().Infof("Attempting to do an Ingress Attach with progFD: %d", progFD)
-	err = l.bpfTCClient.TCEgressAttach(hostVethName, progFD, utils.TC_INGRESS_PROG)
-	if err != nil && utils.IsFileExistsError(err) {
-		log().Warnf("Stale ingress TC filter on %s; detaching before re-attach", hostVethName)
-		if detachErr := l.bpfTCClient.TCEgressDetach(hostVethName); detachErr != nil {
-			log().Errorf("Ingress TC detach failed on %s: %v", hostVethName, detachErr)
-			return 0, loaded, detachErr
-		}
-		err = l.bpfTCClient.TCEgressAttach(hostVethName, progFD, utils.TC_INGRESS_PROG)
-	}
+	// Replace creates the filter, or swaps the program of the one still on the
+	// hook after a restart or a rolled-back attach, so the hook is never empty.
+	err = l.bpfTCClient.TCEgressReplace(hostVethName, progFD, utils.TC_INGRESS_PROG)
 	if err != nil {
 		log().Errorf("Ingress Attach failed %v", err)
 		return 0, loaded, err
@@ -1093,15 +1103,8 @@ func (l *bpfClient) attachEgressBPFProbe(hostVethName string, podIdentifier stri
 	}
 
 	log().Infof("Attempting to do an Egress Attach with progFD: %d", progFD)
-	err = l.bpfTCClient.TCIngressAttach(hostVethName, progFD, utils.TC_EGRESS_PROG)
-	if err != nil && utils.IsFileExistsError(err) {
-		log().Warnf("Stale egress TC filter on %s; detaching before re-attach", hostVethName)
-		if detachErr := l.bpfTCClient.TCIngressDetach(hostVethName); detachErr != nil {
-			log().Errorf("Egress TC detach failed on %s: %v", hostVethName, detachErr)
-			return 0, loaded, detachErr
-		}
-		err = l.bpfTCClient.TCIngressAttach(hostVethName, progFD, utils.TC_EGRESS_PROG)
-	}
+	// See attachIngressBPFProbe.
+	err = l.bpfTCClient.TCIngressReplace(hostVethName, progFD, utils.TC_EGRESS_PROG)
 	if err != nil {
 		log().Errorf("Egress Attach failed %v", err)
 		return 0, loaded, err
@@ -1167,7 +1170,6 @@ func (l *bpfClient) deleteBPFProbes(podIdentifier string) error {
 }
 
 func (l *bpfClient) deleteBPFProgramAndMaps(podIdentifier string, direction string) error {
-	var err error
 	var peBPFContext BPFContext
 	value, ok := l.policyEndpointeBPFContext.Load(podIdentifier)
 	if ok {
@@ -1175,46 +1177,30 @@ func (l *bpfClient) deleteBPFProgramAndMaps(podIdentifier string, direction stri
 	}
 
 	pgmPinPath := utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction)
-	mapPinpath, clusterPolicyMapPinpath := utils.GetBPFMapPinPathFromPodIdentifier(podIdentifier, direction)
-	podStateMapPinPath := utils.GetPodStateBPFMapPinPathFromPodIdentifier(podIdentifier, direction)
-
-	log().Infof("Deleting: Program: %s Map: %s Map: %s", pgmPinPath, mapPinpath, podStateMapPinPath)
-
 	pgmInfo := peBPFContext.ingressPgmInfo
-	mapToDelete, clusterPolicyMap := pgmInfo.Maps[utils.TC_INGRESS_MAP], pgmInfo.Maps[utils.TC_CLUSTER_POLICY_INGRESS_MAP]
-	podStateMapToDelete := pgmInfo.Maps[utils.TC_INGRESS_POD_STATE_MAP]
 	if direction == "egress" {
 		pgmInfo = peBPFContext.egressPgmInfo
-		mapToDelete, clusterPolicyMap = pgmInfo.Maps[utils.TC_EGRESS_MAP], pgmInfo.Maps[utils.TC_CLUSTER_POLICY_EGRESS_MAP]
-		podStateMapToDelete = pgmInfo.Maps[utils.TC_EGRESS_POD_STATE_MAP]
 	}
+
+	log().Infof("Deleting: Program: %s", pgmPinPath)
 
 	var errs []error
 	if pgmInfo.Program.ProgFD != 0 {
-		log().Infof("Found the Program and Map to delete - Program: %s Map: %s Map: %s", pgmPinPath, mapPinpath, podStateMapPinPath)
-		err = unpinProgram(&pgmInfo.Program, pgmPinPath)
+		log().Infof("Found the Program and Maps to delete for pod %s direction %s", podIdentifier, direction)
+		err := unpinProgram(&pgmInfo.Program, pgmPinPath)
 		if err != nil {
 			log().Errorf("Failed to delete the Program: %v", err)
 			errs = append(errs, err)
 			closeAfterFailedUnpin(pgmInfo.Program.ProgFD)
 		}
-		err = unpinMap(&mapToDelete, mapPinpath)
-		if err != nil {
-			log().Errorf("Failed to delete the Map: %v", err)
-			errs = append(errs, err)
-			closeAfterFailedUnpin(int(mapToDelete.MapFD))
-		}
-		err = unpinMap(&podStateMapToDelete, podStateMapPinPath)
-		if err != nil {
-			log().Errorf("Failed to delete PodState Map: %v", err)
-			errs = append(errs, err)
-			closeAfterFailedUnpin(int(podStateMapToDelete.MapFD))
-		}
-		err = unpinMap(&clusterPolicyMap, clusterPolicyMapPinpath)
-		if err != nil {
-			log().Errorf("Failed to delete the cluster policy Map: %v", err)
-			errs = append(errs, err)
-			closeAfterFailedUnpin(int(clusterPolicyMap.MapFD))
+		for _, name := range utils.NamespacedBPFMapsForDirection(direction) {
+			m := pgmInfo.Maps[name]
+			pinPath := utils.GetBPFMapPinPath(podIdentifier, name)
+			if err := unpinMap(&m, pinPath); err != nil {
+				log().Errorf("Failed to delete map %s: %v", name, err)
+				errs = append(errs, err)
+				closeAfterFailedUnpin(int(m.MapFD))
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -1331,27 +1317,30 @@ func removeCtDenyProbePins() {
 	}
 }
 
-// The ingress and egress binaries reference both shared maps, so with either
-// missing they can't load.
+// The ingress and egress binaries reference the shared maps, so with any of
+// them missing they can't load.
 func hasTCSharedMaps(globalMaps map[string]goebpfmaps.BpfMap) bool {
 	_, config := globalMaps[TC_CONFIG_MAP_PIN_PATH]
 	_, pending := globalMaps[TCP_RESET_PENDING_MAP_PIN_PATH]
-	return config && pending
+	_, dropCount := globalMaps[POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH]
+	return config && pending && dropCount
 }
 
-// loadTCSharedMaps returns the config map of TC_SHARED_BINARY, reusing the
-// pinned maps recoverBPFState recovered or loading the binary otherwise.
+// loadTCSharedMaps returns the config map and the policy event drop counter of
+// TC_SHARED_BINARY, reusing the pinned maps recoverBPFState recovered or loading
+// the binary otherwise.
 //
 // Recovered maps are kept because running programs reference them. With
 // reloadMaps, every pod's programs are reloaded anyway, so new maps are safe
 // and the recovered ones are closed.
-func (l *bpfClient) loadTCSharedMaps(reloadMaps bool) (goebpfmaps.BpfMap, error) {
+func (l *bpfClient) loadTCSharedMaps(reloadMaps bool) (goebpfmaps.BpfMap, goebpfmaps.BpfMap, error) {
 	if !reloadMaps {
 		config, configFound := l.globalMaps.Load(TC_CONFIG_MAP_PIN_PATH)
 		_, pendingFound := l.globalMaps.Load(TCP_RESET_PENDING_MAP_PIN_PATH)
-		if configFound && pendingFound {
+		dropCount, dropFound := l.globalMaps.Load(POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH)
+		if configFound && pendingFound && dropFound {
 			log().Info("Recovered the shared TC maps")
-			return config.(goebpfmaps.BpfMap), nil
+			return config.(goebpfmaps.BpfMap), dropCount.(goebpfmaps.BpfMap), nil
 		}
 	}
 	_, maps, err := l.bpfSDKClient.LoadBpfFileWithCustomData(goelf.BpfCustomData{
@@ -1359,37 +1348,44 @@ func (l *bpfClient) loadTCSharedMaps(reloadMaps bool) (goebpfmaps.BpfMap, error)
 		CustomPinPath: globalMapsPinPrefix,
 	})
 	if err != nil {
-		return goebpfmaps.BpfMap{}, err
+		return goebpfmaps.BpfMap{}, goebpfmaps.BpfMap{}, err
 	}
 	config, found := maps[TC_CONFIG_MAP]
 	if !found {
-		return goebpfmaps.BpfMap{}, fmt.Errorf("%s has no %s map", TC_SHARED_BINARY, TC_CONFIG_MAP)
+		return goebpfmaps.BpfMap{}, goebpfmaps.BpfMap{}, fmt.Errorf("%s has no %s map", TC_SHARED_BINARY, TC_CONFIG_MAP)
 	}
-	for _, pinPath := range []string{TC_CONFIG_MAP_PIN_PATH, TCP_RESET_PENDING_MAP_PIN_PATH} {
+	dropCount, found := maps[AWS_EVENTS_DROP_COUNT_MAP]
+	if !found {
+		return goebpfmaps.BpfMap{}, goebpfmaps.BpfMap{}, fmt.Errorf("%s has no %s map", TC_SHARED_BINARY, AWS_EVENTS_DROP_COUNT_MAP)
+	}
+	for _, pinPath := range []string{TC_CONFIG_MAP_PIN_PATH, TCP_RESET_PENDING_MAP_PIN_PATH, POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH} {
 		if recovered, ok := l.globalMaps.LoadAndDelete(pinPath); ok {
 			closeFD(int(recovered.(goebpfmaps.BpfMap).MapFD))
 		}
 	}
 	log().Infof("Loaded %s", TC_SHARED_BINARY)
-	return config, nil
+	return config, dropCount, nil
 }
 
-// tcConfig mirrors struct tc_config in pkg/ebpf/c/tc_shared.h.
+// tcConfig mirrors struct tc_config in pkg/ebpf/c/tc_shared.h. Both fields are
+// __u32, so the struct is 8 bytes with no padding.
 type tcConfig struct {
-	tcpResetOnDeny uint32
+	tcpResetOnDeny   uint32
+	policyEventScope uint32
 }
 
 // tcConfigKey is TC_CONFIG_KEY in pkg/ebpf/c/tc_shared.h: the config map is
 // an array with one entry.
 const tcConfigKey uint32 = 0
 
-// writeTCConfig writes the agent's flags that the TC programs read, at every
-// start.
-func writeTCConfig(configMap goebpfmaps.BpfMap, enableTCPResetOnDeny bool) error {
+// writeTCConfig writes the agent's settings that the TC programs read, at every
+// start: the TCP reset flag and the policy event scope.
+func writeTCConfig(configMap goebpfmaps.BpfMap, enableTCPResetOnDeny bool, policyEventScope uint32) error {
 	var config tcConfig
 	if enableTCPResetOnDeny {
 		config.tcpResetOnDeny = 1
 	}
+	config.policyEventScope = policyEventScope
 	key := tcConfigKey
 	return configMap.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&config)), 0)
 }
@@ -1451,17 +1447,37 @@ func closeRecoveredPodFDs(bpfEntry goelf.BpfData) {
 	}
 }
 
-// closeLoadedObjects closes the FDs of a discarded load. loadedMaps holds only
-// the maps the load created, not the global maps.
-func closeLoadedObjects(progInfo map[string]goelf.BpfData, loadedMaps map[string]goebpfmaps.BpfMap) {
-	for _, bpfData := range progInfo {
-		if bpfData.Program.ProgFD > 0 {
-			closeFD(bpfData.Program.ProgFD)
+// closeLoadedObjects unpins and closes the objects of a discarded load.
+// progInfo keys are the program pin paths. loadedMaps holds only the maps the
+// load created (not global maps); their pin paths are derived from podIdentifier.
+// Unpinning before closing prevents partial-load FDs from staying open and
+// prevents their pins from being recovered into a live BPF context on agent
+// restart. PinMap and PinProg overwrite any existing pin before creating a new
+// one, so stale pins from a failed load do not block retries.
+// Unpin by path is safe: for callers holding podIdentifierLocks no concurrent
+// load for the same identifier can own the pins being removed. The one caller
+// that does not hold that lock — ReAttachEbpfProbes — is safe because it runs
+// before the RPC server starts, so no concurrent caller exists.
+// When an unpin fails, closeAfterFailedUnpin closes the FD only if the SDK
+// still holds it: a failed unlink leaves the FD field set, while a successful
+// unlink followed by a failed close has already zeroed it and released the FD,
+// so closing the saved number again could hit an FD reused by another object.
+func closeLoadedObjects(progInfo map[string]goelf.BpfData, loadedMaps map[string]goebpfmaps.BpfMap, podIdentifier string) {
+	for pinPath, bpfData := range progInfo {
+		prog := bpfData.Program
+		if prog.ProgFD > 0 {
+			if err := unpinProgram(&prog, pinPath); err != nil {
+				closeAfterFailedUnpin(prog.ProgFD)
+			}
 		}
 	}
-	for _, bpfMap := range loadedMaps {
-		if bpfMap.MapFD > 0 {
-			closeFD(int(bpfMap.MapFD))
+	for mapName, bpfMap := range loadedMaps {
+		m := bpfMap
+		if m.MapFD > 0 {
+			pinPath := utils.GetBPFMapPinPath(podIdentifier, mapName)
+			if err := unpinMap(&m, pinPath); err != nil {
+				closeAfterFailedUnpin(int(m.MapFD))
+			}
 		}
 	}
 }
@@ -1487,21 +1503,32 @@ func (l *bpfClient) loadBPFProgram(fileName string, direction string,
 	bpfData, ok := progInfo[pinPath]
 	if !ok {
 		sdkAPIErr.WithLabelValues("LoadBpfFile-NoPinPath").Inc()
-		closeLoadedObjects(progInfo, loadedMaps)
+		closeLoadedObjects(progInfo, loadedMaps, podIdentifier)
 		return nil, -1, fmt.Errorf("no program data found at pinPath %s for pod %s direction %s", pinPath, podIdentifier, direction)
 	}
 
 	progFD := bpfData.Program.ProgFD
 	if progFD == 0 {
 		sdkAPIErr.WithLabelValues("LoadBpfFile-InvalidFD").Inc()
-		closeLoadedObjects(progInfo, loadedMaps)
+		closeLoadedObjects(progInfo, loadedMaps, podIdentifier)
 		return nil, -1, fmt.Errorf("program loaded with invalid FD 0 for pod %s direction %s", podIdentifier, direction)
 	}
 
+	// Kept for the LoadBpfFile-NoMaps metric; the per-map loop below would also
+	// catch this, but would not distinguish it from a partial map set.
 	if len(bpfData.Maps) == 0 {
 		sdkAPIErr.WithLabelValues("LoadBpfFile-NoMaps").Inc()
-		closeLoadedObjects(progInfo, loadedMaps)
+		closeLoadedObjects(progInfo, loadedMaps, podIdentifier)
 		return nil, -1, fmt.Errorf("program loaded but has no associated maps for pod %s direction %s progFD %d", podIdentifier, direction, progFD)
+	}
+
+	for _, name := range utils.NamespacedBPFMapsForDirection(direction) {
+		m, ok := bpfData.Maps[name]
+		if !ok || m.MapFD == 0 {
+			sdkAPIErr.WithLabelValues("LoadBpfFile-MissingMap").Inc()
+			closeLoadedObjects(progInfo, loadedMaps, podIdentifier)
+			return nil, -1, fmt.Errorf("program loaded missing map %s for pod %s direction %s", name, podIdentifier, direction)
+		}
 	}
 
 	log().Infof("Prog Load Succeeded for %s, progFD: %d, pinpath: %s, maps: %d", direction, progFD, pinPath, len(bpfData.Maps))
