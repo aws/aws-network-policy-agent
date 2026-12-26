@@ -683,6 +683,13 @@ func TestBpfClient_AttacheBPFProbes(t *testing.T) {
 		},
 	}
 
+	origGetHostVethName := utils.GetHostVethName
+	origGetHostVethIfIndex := getHostVethIfIndex
+	t.Cleanup(func() {
+		utils.GetHostVethName = origGetHostVethName
+		getHostVethIfIndex = origGetHostVethIfIndex
+	})
+
 	for _, tt := range tests {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
@@ -713,6 +720,9 @@ func TestBpfClient_AttacheBPFProbes(t *testing.T) {
 
 		utils.GetHostVethName = func(podName, podNamespace string, interfaceIndex int, interfacePrefixes []string) (string, error) {
 			return "mockedveth0", nil
+		}
+		getHostVethIfIndex = func(name string) (int, error) {
+			return 1, nil
 		}
 
 		t.Run(tt.name, func(t *testing.T) {
@@ -748,6 +758,9 @@ func TestBpfClient_AttacheBPFProbes(t *testing.T) {
 			utils.GetHostVethName = func(podName, podNamespace string, interfaceIndex int, interfacePrefixes []string) (string, error) {
 				return fmt.Sprintf("mockedveth%d", interfaceIndex), nil
 			}
+			stubHostVethIfIndex(t, func(name string) (int, error) {
+				return 10 + int(name[len(name)-1]-'0'), nil
+			})
 
 			_, gotError := testBpfClient.AttacheBPFProbes(tt.testPod, tt.podIdentifier, tt.numInterfaces, false)
 			assert.ErrorIs(t, gotError, tt.wantErr)
@@ -1115,9 +1128,14 @@ func TestBpfClient_AttacheBPFProbes_MultipleInterfacesFlow(t *testing.T) {
 		deletedPods:               new(sync.Map),
 	}
 
+	origGetHostVethName := utils.GetHostVethName
+	t.Cleanup(func() { utils.GetHostVethName = origGetHostVethName })
 	utils.GetHostVethName = func(podName, podNamespace string, interfaceIndex int, interfacePrefixes []string) (string, error) {
 		return fmt.Sprintf("mockedveth%d", interfaceIndex), nil
 	}
+	stubHostVethIfIndex(t, func(name string) (int, error) {
+		return 10 + int(name[len(name)-1]-'0'), nil
+	})
 
 	_, err := testBpfClient.AttacheBPFProbes(testPod, podIdentifier, 2, false)
 	assert.NoError(t, err)
@@ -1356,9 +1374,7 @@ func TestAttacheBPFProbes_ConfirmedLiveClearsDeletedMarker(t *testing.T) {
 		ingressPgmInfo: goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgID: 2, ProgFD: 3}},
 		egressPgmInfo:  goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgID: 4, ProgFD: 5}},
 	})
-	utils.GetHostVethName = func(_, _ string, _ int, _ []string) (string, error) {
-		return "mockedveth0", nil
-	}
+	stubHostVeth(t)
 
 	// CNI DEL of the previous pod with this name, then CNI ADD of the new one
 	testBpfClient.deletedPods.Store(podNamespacedName, time.Now())
@@ -1586,9 +1602,7 @@ func TestBpfClient_AttacheBPFProbes_WaitsForInProgressDelete(t *testing.T) {
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
 
-	origGetHostVethName := utils.GetHostVethName
-	defer func() { utils.GetHostVethName = origGetHostVethName }()
-	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "mockedveth0", nil }
+	stubHostVeth(t)
 
 	pod := types.NamespacedName{Name: "ds-old", Namespace: "ns"}
 	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
@@ -1647,9 +1661,7 @@ func TestBpfClient_AttacheBPFProbes_ReportsFreshLoadAfterLastPodDeleted(t *testi
 	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
-	origGetHostVethName := utils.GetHostVethName
-	defer func() { utils.GetHostVethName = origGetHostVethName }()
-	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "mockedveth0", nil }
+	stubHostVeth(t)
 
 	first, err := client.AttacheBPFProbes(newPod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
 	assert.NoError(t, err)
@@ -1779,9 +1791,7 @@ func TestBpfClient_AttacheBPFProbes_ConfirmedLiveAttachSurvivesConcurrentDelete(
 	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
-	origGetHostVethName := utils.GetHostVethName
-	defer func() { utils.GetHostVethName = origGetHostVethName }()
-	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "mockedveth0", nil }
+	stubHostVeth(t)
 
 	client.podIdentifierLocks.Lock(podIdentifier) // the previous web-0's CNI DEL
 	type result struct {
@@ -1826,9 +1836,7 @@ func TestBpfClient_AttacheBPFProbes_OnlyTheLoadingAttachIsFirstPod(t *testing.T)
 	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil).Times(2)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
-	origGetHostVethName := utils.GetHostVethName
-	defer func() { utils.GetHostVethName = origGetHostVethName }()
-	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "mockedveth0", nil }
+	stubHostVeth(t)
 
 	attach := func(name string) bool {
 		t.Helper()
@@ -1867,9 +1875,7 @@ func TestBpfClient_AttacheBPFProbes_FirstPodDecidedAfterConcurrentDelete(t *test
 	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
-	origGetHostVethName := utils.GetHostVethName
-	defer func() { utils.GetHostVethName = origGetHostVethName }()
-	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "mockedveth0", nil }
+	stubHostVeth(t)
 
 	client.podIdentifierLocks.Lock(podIdentifier) // the old pod's CNI DEL
 	type result struct {
@@ -1912,9 +1918,7 @@ func TestBpfClient_AttacheBPFProbes_ConcurrentSiblingsLoadProgramsOnce(t *testin
 	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil).Times(2)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
-	origGetHostVethName := utils.GetHostVethName
-	defer func() { utils.GetHostVethName = origGetHostVethName }()
-	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "mockedveth0", nil }
+	stubHostVeth(t)
 
 	client.podIdentifierLocks.Lock(podIdentifier) // hold both ADDs until they are queued
 	firsts := make(chan bool, 2)
@@ -2217,11 +2221,19 @@ func assertUnpinnedMapFDs(t *testing.T, bpffs *bpffsRecorder, podIdentifier, dir
 	assert.Equal(t, uint32(testPodStateMapFD), bpffs.mapFDs[utils.GetPodStateBPFMapPinPathFromPodIdentifier(podIdentifier, direction)])
 }
 
+func stubHostVethIfIndex(t *testing.T, fn func(string) (int, error)) {
+	t.Helper()
+	orig := getHostVethIfIndex
+	t.Cleanup(func() { getHostVethIfIndex = orig })
+	getHostVethIfIndex = fn
+}
+
 func stubHostVeth(t *testing.T) {
 	t.Helper()
 	orig := utils.GetHostVethName
 	t.Cleanup(func() { utils.GetHostVethName = orig })
 	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "mockedveth0", nil }
+	stubHostVethIfIndex(t, func(string) (int, error) { return 1, nil })
 }
 
 func assertNotRegistered(t *testing.T, client *bpfClient, pod types.NamespacedName) {
@@ -2229,7 +2241,8 @@ func assertNotRegistered(t *testing.T, client *bpfClient, pod types.NamespacedNa
 	podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
 	_, ingress := client.ingressPodToProgMap.Load(podKey)
 	_, egress := client.egressPodToProgMap.Load(podKey)
-	assert.False(t, ingress || egress, "a failed attach must not register the pod")
+	_, veths := client.podAttachedVeths.Load(podKey)
+	assert.False(t, ingress || egress || veths, "a failed attach must not register the pod")
 }
 
 func sdkAPIErrCount(t *testing.T, label string) float64 {
@@ -2650,6 +2663,7 @@ func TestBpfClient_AttacheBPFProbes_MissingInterfaceLoadsNothing(t *testing.T) {
 		}
 		return "mockedveth0", nil
 	}
+	stubHostVethIfIndex(t, func(string) (int, error) { return 1, nil })
 
 	pod := types.NamespacedName{Name: "multi-nic", Namespace: "ns"}
 	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
@@ -2849,6 +2863,9 @@ func TestBpfClient_AttacheBPFProbes_SecondInterfaceAttachFailureUnloads(t *testi
 	utils.GetHostVethName = func(_ string, _ string, index int, _ []string) (string, error) {
 		return fmt.Sprintf("mockedveth%d", index), nil
 	}
+	stubHostVethIfIndex(t, func(name string) (int, error) {
+		return 10 + int(name[len(name)-1]-'0'), nil
+	})
 
 	pod := types.NamespacedName{Name: "multi-nic", Namespace: "ns"}
 	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
@@ -3483,4 +3500,392 @@ func TestRetryAfterRollbackReplacesFilterKernel(t *testing.T) {
 	assert.Equal(t, [2][]uint32{{progID(t, retry.ingressFD)}, {progID(t, retry.egressFD)}}, hookIDs(t, link),
 		"each hook must run the retry's program")
 	assert.Zero(t, watcher.detaches)
+}
+
+func TestBpfClient_AttacheBPFProbes_UnchangedIfIndexShortCircuits(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	pod := types.NamespacedName{Name: "kr-0", Namespace: "adv-a"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
+
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("eni-kr0", ingressProgFD, utils.TC_INGRESS_PROG).Return(nil).Times(1)
+	mockTCClient.EXPECT().TCIngressReplace("eni-kr0", egressProgFD, utils.TC_EGRESS_PROG).Return(nil).Times(1)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	origVeth := utils.GetHostVethName
+	t.Cleanup(func() { utils.GetHostVethName = origVeth })
+	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "eni-kr0", nil }
+	stubHostVethIfIndex(t, func(name string) (int, error) {
+		require.Equal(t, "eni-kr0", name)
+		return 29, nil
+	})
+
+	first, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+	assert.True(t, first)
+
+	// Reconciler call with unchanged ifindex must short-circuit with no TC calls.
+	first, err = client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_UNKNOWN, false)
+	require.NoError(t, err)
+	assert.False(t, first)
+
+	// Repeated CNI ADD with unchanged ifindex must also short-circuit.
+	first, err = client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+	assert.False(t, first)
+
+	cached, ok := client.podAttachedVeths.Load(podKey)
+	require.True(t, ok)
+	assert.Equal(t, []attachedVeth{{name: "eni-kr0", ifindex: 29}}, cached)
+}
+
+func TestBpfClient_AttacheBPFProbes_ReattachesWhenIfIndexChanges(t *testing.T) {
+	tests := []struct {
+		name             string
+		numInterfaces    int
+		podConfirmedLive bool
+	}{
+		{
+			name:             "CNI ADD for recreated same-name pod",
+			numInterfaces:    INTERFACE_COUNT_DEFAULT,
+			podConfirmedLive: true,
+		},
+		{
+			name:             "Reconciler for recreated same-name pod",
+			numInterfaces:    INTERFACE_COUNT_UNKNOWN,
+			podConfirmedLive: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := newRaceTestBpfClient(t)
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			pod := types.NamespacedName{Name: "kr-0", Namespace: "adv-a"}
+			podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+			podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
+
+			ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+			egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+			mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			gomock.InOrder(
+				mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+				mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+			)
+			mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+			mockTCClient.EXPECT().TCEgressReplace("eni-kr0", ingressProgFD, utils.TC_INGRESS_PROG).Return(nil).Times(2)
+			mockTCClient.EXPECT().TCIngressReplace("eni-kr0", egressProgFD, utils.TC_EGRESS_PROG).Return(nil).Times(2)
+			client.bpfSDKClient = mockSDKClient
+			client.bpfTCClient = mockTCClient
+
+			currentIfIndex := 29
+			origVeth := utils.GetHostVethName
+			t.Cleanup(func() { utils.GetHostVethName = origVeth })
+			utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "eni-kr0", nil }
+			stubHostVethIfIndex(t, func(name string) (int, error) {
+				require.Equal(t, "eni-kr0", name)
+				return currentIfIndex, nil
+			})
+
+			// Initial pod attaches to ifindex 29.
+			first, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+			require.NoError(t, err)
+			assert.True(t, first)
+
+			// Missed CNI DEL: pod is recreated with the same host veth name and new ifindex 54.
+			currentIfIndex = 54
+			first, err = client.AttacheBPFProbes(pod, podIdentifier, tt.numInterfaces, tt.podConfirmedLive)
+			require.NoError(t, err)
+			assert.False(t, first)
+
+			cached, ok := client.podAttachedVeths.Load(podKey)
+			require.True(t, ok)
+			assert.Equal(t, []attachedVeth{{name: "eni-kr0", ifindex: 54}}, cached)
+
+			// Subsequent reconcile with unchanged new ifindex short-circuits again.
+			first, err = client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_UNKNOWN, false)
+			require.NoError(t, err)
+			assert.False(t, first)
+		})
+	}
+}
+
+func TestBpfClient_AttacheBPFProbes_ReattachCleansStaleProgFDMapping(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	pod := types.NamespacedName{Name: "app-0", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
+
+	const oldIngressFD, oldEgressFD = 3, 5
+	const newIngressFD, newEgressFD = 13, 15
+
+	client.ingressPodToProgMap.Store(podKey, oldIngressFD)
+	client.ingressProgToPodsMap.Store(oldIngressFD, map[string]struct{}{podKey: {}})
+	client.egressPodToProgMap.Store(podKey, oldEgressFD)
+	client.egressProgToPodsMap.Store(oldEgressFD, map[string]struct{}{podKey: {}})
+	client.podAttachedVeths.Store(podKey, []attachedVeth{{name: "eni-app0", ifindex: 29}})
+	client.policyEndpointeBPFContext.Store(podIdentifier, BPFContext{
+		ingressPgmInfo: goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgFD: newIngressFD}},
+		egressPgmInfo:  goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgFD: newEgressFD}},
+	})
+
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("eni-app0", newIngressFD, utils.TC_INGRESS_PROG).Return(nil).Times(1)
+	mockTCClient.EXPECT().TCIngressReplace("eni-app0", newEgressFD, utils.TC_EGRESS_PROG).Return(nil).Times(1)
+	client.bpfSDKClient = mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	client.bpfTCClient = mockTCClient
+
+	origVeth := utils.GetHostVethName
+	t.Cleanup(func() { utils.GetHostVethName = origVeth })
+	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "eni-app0", nil }
+	stubHostVethIfIndex(t, func(string) (int, error) { return 54, nil })
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+
+	gotIngressFD, ok := client.ingressPodToProgMap.Load(podKey)
+	require.True(t, ok)
+	assert.Equal(t, newIngressFD, gotIngressFD)
+	_, oldIngressPresent := client.ingressProgToPodsMap.Load(oldIngressFD)
+	assert.False(t, oldIngressPresent, "stale ingress progFD mapping must be removed")
+	newIngressSet, ok := client.ingressProgToPodsMap.Load(newIngressFD)
+	require.True(t, ok)
+	assert.Contains(t, newIngressSet.(map[string]struct{}), podKey)
+
+	gotEgressFD, ok := client.egressPodToProgMap.Load(podKey)
+	require.True(t, ok)
+	assert.Equal(t, newEgressFD, gotEgressFD)
+	_, oldEgressPresent := client.egressProgToPodsMap.Load(oldEgressFD)
+	assert.False(t, oldEgressPresent, "stale egress progFD mapping must be removed")
+	newEgressSet, ok := client.egressProgToPodsMap.Load(newEgressFD)
+	require.True(t, ok)
+	assert.Contains(t, newEgressSet.(map[string]struct{}), podKey)
+}
+
+func TestBpfClient_AttacheBPFProbes_MultiNICReattachesWhenOneIfIndexChanges(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	client.isMultiNICEnabled = true
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	pod := types.NamespacedName{Name: "multi-0", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
+
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("eni-m0", ingressProgFD, utils.TC_INGRESS_PROG).Return(nil).Times(2)
+	mockTCClient.EXPECT().TCIngressReplace("eni-m0", egressProgFD, utils.TC_EGRESS_PROG).Return(nil).Times(2)
+	mockTCClient.EXPECT().TCEgressReplace("eni-m1", ingressProgFD, utils.TC_INGRESS_PROG).Return(nil).Times(2)
+	mockTCClient.EXPECT().TCIngressReplace("eni-m1", egressProgFD, utils.TC_EGRESS_PROG).Return(nil).Times(2)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	ifIndexes := map[string]int{
+		"eni-m0": 10,
+		"eni-m1": 11,
+	}
+	origVeth := utils.GetHostVethName
+	t.Cleanup(func() { utils.GetHostVethName = origVeth })
+	utils.GetHostVethName = func(_ string, _ string, index int, _ []string) (string, error) {
+		return fmt.Sprintf("eni-m%d", index), nil
+	}
+	stubHostVethIfIndex(t, func(name string) (int, error) {
+		return ifIndexes[name], nil
+	})
+
+	// Initial attach for 2 interfaces.
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, 2, true)
+	require.NoError(t, err)
+
+	// Reconcile with INTERFACE_COUNT_UNKNOWN while both ifindexes match must short-circuit.
+	_, err = client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_UNKNOWN, false)
+	require.NoError(t, err)
+
+	// Only the second interface's ifindex changes.
+	ifIndexes["eni-m1"] = 42
+	_, err = client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_UNKNOWN, false)
+	require.NoError(t, err)
+
+	cached, ok := client.podAttachedVeths.Load(podKey)
+	require.True(t, ok)
+	assert.Equal(t, []attachedVeth{
+		{name: "eni-m0", ifindex: 10},
+		{name: "eni-m1", ifindex: 42},
+	}, cached)
+
+	// Subsequent reconcile with updated ifindexes short-circuits again.
+	_, err = client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_UNKNOWN, false)
+	require.NoError(t, err)
+}
+
+func TestBpfClient_AttacheBPFProbes_ReattachesWhenVethPrefixChanges(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	pod := types.NamespacedName{Name: "app-0", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
+
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	gomock.InOrder(
+		mockTCClient.EXPECT().TCEgressReplace("eni-app0", ingressProgFD, utils.TC_INGRESS_PROG).Return(nil),
+		mockTCClient.EXPECT().TCIngressReplace("eni-app0", egressProgFD, utils.TC_EGRESS_PROG).Return(nil),
+		mockTCClient.EXPECT().TCEgressReplace("vlan-app0", ingressProgFD, utils.TC_INGRESS_PROG).Return(nil),
+		mockTCClient.EXPECT().TCIngressReplace("vlan-app0", egressProgFD, utils.TC_EGRESS_PROG).Return(nil),
+	)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	currentVeth := "eni-app0"
+	ifIndexes := map[string]int{"eni-app0": 29}
+	origVeth := utils.GetHostVethName
+	t.Cleanup(func() { utils.GetHostVethName = origVeth })
+	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return currentVeth, nil }
+	stubHostVethIfIndex(t, func(name string) (int, error) {
+		idx, ok := ifIndexes[name]
+		if !ok {
+			return 0, errors.New("Link not found")
+		}
+		return idx, nil
+	})
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+
+	// Replacement uses a branch-ENI vlan link while the old eni link is gone.
+	delete(ifIndexes, "eni-app0")
+	currentVeth = "vlan-app0"
+	ifIndexes["vlan-app0"] = 54
+
+	_, err = client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+
+	cached, ok := client.podAttachedVeths.Load(podKey)
+	require.True(t, ok)
+	assert.Equal(t, []attachedVeth{{name: "vlan-app0", ifindex: 54}}, cached)
+}
+
+func TestBpfClient_AttacheBPFProbes_FailedReattachKeepsOldIfIndex(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	pod := types.NamespacedName{Name: "retry-0", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
+
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	gomock.InOrder(
+		mockTCClient.EXPECT().TCEgressReplace("eni-retry0", ingressProgFD, utils.TC_INGRESS_PROG).Return(nil),
+		mockTCClient.EXPECT().TCIngressReplace("eni-retry0", egressProgFD, utils.TC_EGRESS_PROG).Return(nil),
+		// Failed re-attach after veth recreation: ingress succeeds, egress fails.
+		mockTCClient.EXPECT().TCEgressReplace("eni-retry0", ingressProgFD, utils.TC_INGRESS_PROG).Return(nil),
+		mockTCClient.EXPECT().TCIngressReplace("eni-retry0", egressProgFD, utils.TC_EGRESS_PROG).Return(errors.New("replace failed")),
+		// Retry must not short-circuit and must attach both directions.
+		mockTCClient.EXPECT().TCEgressReplace("eni-retry0", ingressProgFD, utils.TC_INGRESS_PROG).Return(nil),
+		mockTCClient.EXPECT().TCIngressReplace("eni-retry0", egressProgFD, utils.TC_EGRESS_PROG).Return(nil),
+	)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	currentIfIndex := 29
+	origVeth := utils.GetHostVethName
+	t.Cleanup(func() { utils.GetHostVethName = origVeth })
+	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "eni-retry0", nil }
+	stubHostVethIfIndex(t, func(string) (int, error) { return currentIfIndex, nil })
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+
+	currentIfIndex = 54
+	_, err = client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.ErrorContains(t, err, "replace failed")
+
+	cached, ok := client.podAttachedVeths.Load(podKey)
+	require.True(t, ok)
+	assert.Equal(t, []attachedVeth{{name: "eni-retry0", ifindex: 29}}, cached, "failed re-attach must not overwrite cached ifindex")
+
+	_, err = client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+
+	cached, ok = client.podAttachedVeths.Load(podKey)
+	require.True(t, ok)
+	assert.Equal(t, []attachedVeth{{name: "eni-retry0", ifindex: 54}}, cached)
+}
+
+func TestBpfClient_DeleteBPFProbes_EvictsCachedVethIfIndex(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	recordBPFFS(t)
+
+	pod := types.NamespacedName{Name: "kr-0", Namespace: "adv-a"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
+
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("eni-kr0", ingressProgFD, utils.TC_INGRESS_PROG).Return(nil).Times(1)
+	mockTCClient.EXPECT().TCIngressReplace("eni-kr0", egressProgFD, utils.TC_EGRESS_PROG).Return(nil).Times(1)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	origVeth := utils.GetHostVethName
+	t.Cleanup(func() { utils.GetHostVethName = origVeth })
+	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "eni-kr0", nil }
+	stubHostVethIfIndex(t, func(string) (int, error) { return 29, nil })
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+	_, ok := client.podAttachedVeths.Load(podKey)
+	require.True(t, ok, "veth ifindex must be cached after attach")
+
+	require.NoError(t, client.DeleteBPFProbes(pod, podIdentifier))
+	_, ok = client.podAttachedVeths.Load(podKey)
+	assert.False(t, ok, "DeleteBPFProbes must evict cached veth ifindex")
 }

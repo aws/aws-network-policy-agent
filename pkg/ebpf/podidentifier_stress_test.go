@@ -96,6 +96,9 @@ func TestBpfClient_ConcurrentLifecycleKeepsShadowMapsConsistent(t *testing.T) {
 	origGetHostVethName := utils.GetHostVethName
 	defer func() { utils.GetHostVethName = origGetHostVethName }()
 	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "mockedveth0", nil }
+	origGetHostVethIfIndex := getHostVethIfIndex
+	defer func() { getHostVethIfIndex = origGetHostVethIfIndex }()
+	getHostVethIfIndex = func(string) (int, error) { return 1, nil }
 	origNewInMemoryBpfMap := newInMemoryBpfMap
 	defer func() { newInMemoryBpfMap = origNewInMemoryBpfMap }()
 	newInMemoryBpfMap = func(bpfMap *goebpfmaps.BpfMap) (*InMemoryBpfMap, error) {

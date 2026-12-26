@@ -30,6 +30,7 @@ import (
 	"github.com/aws/aws-network-policy-agent/pkg/utils/cp"
 	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -104,6 +105,21 @@ var ctDenyKfuncs = []string{"bpf_skb_ct_lookup", "bpf_ct_change_timeout", "bpf_c
 // checkKfuncs reports whether the running kernel has the given kfuncs. Tests
 // replace it to fake the kernel.
 var checkKfuncs = goebpfbtf.CheckKfuncs
+
+// getHostVethIfIndex returns the kernel ifindex of hostVethName. Tests replace
+// it when stubbing host veths without real netlink interfaces.
+var getHostVethIfIndex = func(hostVethName string) (int, error) {
+	link, err := netlink.LinkByName(hostVethName)
+	if err != nil {
+		return 0, err
+	}
+	return link.Attrs().Index, nil
+}
+
+type attachedVeth struct {
+	name    string
+	ifindex int
+}
 
 func log() logger.Logger {
 	return logger.Get()
@@ -504,6 +520,10 @@ type bpfClient struct {
 	clusterPolicyEgressInMemoryMap *sync.Map
 	// This is in-memory map to track recently deleted pods (key: podNamespacedName, value: time added to map)
 	deletedPods *sync.Map
+	// Stores the host veth names and kernel ifindexes last attached for each pod
+	// (key: podNamespacedName, value: []attachedVeth). Validated before skipping
+	// attach so a same-name replacement pod gets probes on its new veth.
+	podAttachedVeths sync.Map
 }
 
 // resolveGlobalMap prefers the map from a fresh events-binary load, else the
@@ -888,6 +908,9 @@ func (l *bpfClient) loadIPAMDataFromFile(filePath string) error {
 
 // getInterfaceCountFromBackupFile attempts to read interface count from ipam.json loaded in podNameToInterfaceCount cache
 func (l *bpfClient) getInterfaceCountFromBackupFile(pod types.NamespacedName, podIdentifier string) (int, error) {
+	if l.podNameToInterfaceCount == nil {
+		return 0, errors.New("interface count not found in podNameToInterfaceCount cache")
+	}
 	podNamespacedName := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
 	if count, ok := l.podNameToInterfaceCount.Load(podNamespacedName); ok {
 		return count.(int), nil
@@ -914,6 +937,12 @@ func (l *bpfClient) getInterfaceCountForPod(pod types.NamespacedName, podIdentif
 	if err == nil && backupInterfaceCount > 0 {
 		log().Infof("Found interface count %d from cache for pod %s", backupInterfaceCount, pod.Name)
 		return backupInterfaceCount, nil
+	}
+
+	if value, ok := l.podAttachedVeths.Load(utils.GetPodNamespacedName(pod.Name, pod.Namespace)); ok {
+		if cached, ok := value.([]attachedVeth); ok && len(cached) > 0 {
+			return len(cached), nil
+		}
 	}
 
 	// No interface count available and multi-NIC enabled - skip attachment
@@ -963,8 +992,13 @@ func (l *bpfClient) AttacheBPFProbes(pod types.NamespacedName, podIdentifier str
 	}()
 
 	// Check if an eBPF probe is already attached on both ingress and egress direction(s) for this pod.
-	// If yes, then skip probe attach flow for this pod.
+	// Verify the recorded host veth ifindexes still match the current kernel links so a same-name
+	// replacement pod after a missed CNI DEL is not skipped.
 	isIngressProbeAttached, isEgressProbeAttached := l.isEBPFProbeAttached(pod.Name, pod.Namespace)
+	if (isIngressProbeAttached || isEgressProbeAttached) && !l.areAttachedVethsCurrent(podNamespacedName, numInterfaces) {
+		log().Infof("Host veth changed for pod %s in namespace %s; re-attaching eBPF probes", pod.Name, pod.Namespace)
+		isIngressProbeAttached, isEgressProbeAttached = false, false
+	}
 	if isIngressProbeAttached && isEgressProbeAttached {
 		return firstPodInPodIdentifier, nil
 	}
@@ -975,16 +1009,26 @@ func (l *bpfClient) AttacheBPFProbes(pod types.NamespacedName, podIdentifier str
 		return false, err
 	}
 
-	hostVethNames := make([]string, actualInterfaceCount)
-	for index := range hostVethNames {
+	// Read each veth's kernel ifindex before attaching so a concurrent veth recreation
+	// cannot cause the cache to record the new unattached ifindex.
+	attachedVeths := make([]attachedVeth, actualInterfaceCount)
+	for index := range attachedVeths {
 		// We attach the TC probes to the hostVeth interfaces of the pod. Derive the hostVeth name from the Name and Namespace of the Pod.
 		// Note: The below naming convention is tied to VPC CNI and isn't meant to be generic
-		hostVethNames[index], err = utils.GetHostVethName(pod.Name, pod.Namespace, index, []string{POD_VETH_PREFIX, BRANCH_ENI_VETH_PREFIX})
+		var hostVethName string
+		hostVethName, err = utils.GetHostVethName(pod.Name, pod.Namespace, index, []string{POD_VETH_PREFIX, BRANCH_ENI_VETH_PREFIX})
 		if err != nil {
 			// A multiple-prefix match is not a missing pod, so the error matters here.
 			log().Warnf("Failed to attach ebpf probes for pod %s in namespace %s. Pod might have been deleted: %v", pod.Name, pod.Namespace, err)
 			return false, err
 		}
+		var ifIndex int
+		ifIndex, err = getHostVethIfIndex(hostVethName)
+		if err != nil {
+			log().Warnf("Failed to read ifindex for host veth %s of pod %s in namespace %s: %v", hostVethName, pod.Name, pod.Namespace, err)
+			return false, err
+		}
+		attachedVeths[index] = attachedVeth{name: hostVethName, ifindex: ifIndex}
 	}
 
 	// Load every program this pod still needs before attaching any, so a failed
@@ -1004,7 +1048,8 @@ func (l *bpfClient) AttacheBPFProbes(pod types.NamespacedName, podIdentifier str
 		}
 	}
 
-	for index, hostVethName := range hostVethNames {
+	for index, veth := range attachedVeths {
+		hostVethName := veth.name
 		log().Infof("AttacheBPFProbes for pod %s in namespace %s with hostVethName %s at interface %d", pod.Name, pod.Namespace, hostVethName, index)
 
 		if !isIngressProbeAttached {
@@ -1034,16 +1079,19 @@ func (l *bpfClient) AttacheBPFProbes(pod types.NamespacedName, podIdentifier str
 		}
 	}
 	if !isIngressProbeAttached {
+		l.deletePodFromIngressProgPodCaches(pod.Name, pod.Namespace)
 		l.ingressPodToProgMap.Store(podNamespacedName, ingressProgFD)
 		currentPodSet, _ := l.ingressProgToPodsMap.LoadOrStore(ingressProgFD, make(map[string]struct{}))
 		currentPodSet.(map[string]struct{})[podNamespacedName] = struct{}{}
 	}
 
 	if !isEgressProbeAttached {
+		l.deletePodFromEgressProgPodCaches(pod.Name, pod.Namespace)
 		l.egressPodToProgMap.Store(podNamespacedName, egressProgFD)
 		currentPodSet, _ := l.egressProgToPodsMap.LoadOrStore(egressProgFD, make(map[string]struct{}))
 		currentPodSet.(map[string]struct{})[podNamespacedName] = struct{}{}
 	}
+	l.podAttachedVeths.Store(podNamespacedName, attachedVeths)
 	return firstPodInPodIdentifier, nil
 }
 
@@ -1122,10 +1170,12 @@ func (l *bpfClient) DeleteBPFProbes(pod types.NamespacedName, podIdentifier stri
 	defer l.podIdentifierLocks.Unlock(podIdentifier)
 	log().Debugf("Got the podIdentifierLock for Pod: %s Namespace: %s PodIdentifier: %s", pod.Name, pod.Namespace, podIdentifier)
 
+	podNamespacedName := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
 	isProgFdShared, err := l.isProgFdShared(pod.Name, pod.Namespace)
 	l.deletePodFromIngressProgPodCaches(pod.Name, pod.Namespace)
 	l.deletePodFromEgressProgPodCaches(pod.Name, pod.Namespace)
-	l.deletedPods.Store(utils.GetPodNamespacedName(pod.Name, pod.Namespace), time.Now())
+	l.podAttachedVeths.Delete(podNamespacedName)
+	l.deletedPods.Store(podNamespacedName, time.Now())
 
 	if err == nil && !isProgFdShared {
 		err := l.deleteBPFProbes(podIdentifier)
@@ -1784,6 +1834,33 @@ func (l *bpfClient) isEBPFProbeAttached(podName string, podNamespace string) (bo
 		egress = true
 	}
 	return ingress, egress
+}
+
+// areAttachedVethsCurrent reports whether the host veths recorded when probes
+// were last attached for podNamespacedName still exist with the same kernel
+// ifindexes and match numInterfaces when known.
+func (l *bpfClient) areAttachedVethsCurrent(podNamespacedName string, numInterfaces int) bool {
+	value, ok := l.podAttachedVeths.Load(podNamespacedName)
+	if !ok {
+		return false
+	}
+	cached, ok := value.([]attachedVeth)
+	if !ok || len(cached) == 0 {
+		return false
+	}
+	if numInterfaces > 0 && len(cached) != numInterfaces {
+		return false
+	}
+	for _, veth := range cached {
+		if veth.ifindex <= 0 {
+			return false
+		}
+		currentIfIndex, err := getHostVethIfIndex(veth.name)
+		if err != nil || currentIfIndex != veth.ifindex {
+			return false
+		}
+	}
+	return true
 }
 
 // isFirstPodInPodIdentifierLocked reports whether podIdentifier is missing an ingress
