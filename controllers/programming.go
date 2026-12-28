@@ -105,16 +105,15 @@ func setupProgrammer(mgr ctrl.Manager, name string, queue priorityqueue.Priority
 //     These are queued whether or not they have programs here: a pass that finds none writes
 //     nothing, and leaving one out because it has no programs yet would race a pass whose first
 //     attach is creating them.
-//   - The ones it selects only through replicas on other nodes, if they have programs here: its
-//     rules reach this node's replicas through the maps they share. A pass that is creating an
-//     identifier's programs while this reconcile runs reads the identifier's policies after its
-//     attach, so it writes this reconcile's change.
-//   - The ones it stopped selecting (stale) only through replicas on other nodes, if they have
-//     programs here, but only once the policy has no live slices. While it is live, a rollout
-//     may be between NPC dropping the last old replica and listing the new pod here, so the
-//     replicas here keep its rules, as on main, until the identifier is next written.
+//   - The ones it selects, or stopped selecting (stale), only through replicas on other nodes,
+//     if they have programs here: its rules reach this node's replicas through the maps they
+//     share. A pass that is creating an identifier's programs while this reconcile runs reads
+//     the identifier's policies after its attach, so it writes this reconcile's change.
+//
+// During a rollout, after NPC drops the last old replica and before it lists the new pod, the
+// identifier is rewritten without the policy; it gets the rules back once NPC lists the new pod.
 func identifiersToProgram(ebpfClient ebpf.BpfClient, selected map[string]bool, stale []string,
-	localPods, priorLocalPods map[string][]npatypes.Pod, policyLive bool) []string {
+	localPods, priorLocalPods map[string][]npatypes.Pod) []string {
 	podIdentifiers := make([]string, 0, len(localPods)+len(priorLocalPods))
 	for podIdentifier := range localPods {
 		podIdentifiers = append(podIdentifiers, podIdentifier)
@@ -130,10 +129,8 @@ func identifiersToProgram(ebpfClient ebpf.BpfClient, selected map[string]bool, s
 	for podIdentifier := range selected {
 		withPrograms(podIdentifier)
 	}
-	if !policyLive {
-		for _, podIdentifier := range stale {
-			withPrograms(podIdentifier)
-		}
+	for _, podIdentifier := range stale {
+		withPrograms(podIdentifier)
 	}
 	slices.Sort(podIdentifiers)
 	return slices.Compact(podIdentifiers)

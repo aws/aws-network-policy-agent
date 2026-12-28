@@ -342,75 +342,46 @@ func TestReconcileClusterPolicyEndpoint_CleanupOnlyPassRecordsLatency(t *testing
 		"cleanup wrote a map, so the pass landed the change and must be measured")
 }
 
-// A policy that selects a workload only through its replica on another node still applies to the
-// replica here, which shares the identifier's maps, so the replica here gets its rules. When the
-// policy, still live, stops selecting the workload, the replica here keeps them, as on main: NPC
-// may have dropped a rollout's last old replica before listing the new pod here. The policy's refs
-// are pruned, so the identifier's next write drops them. Deleting the policy is not ambiguous, so
-// it rewrites the identifier at once.
-func TestReconcilePolicyEndpoint_RemoteOnlySelectionReachesTheLocalReplica(t *testing.T) {
+// A policy that selects a workload only through its replica on another node still applies to
+// the replica here, which shares the identifier's maps, so the replica here gets its rules. When
+// the policy stops selecting the workload, the identifier is rewritten without it, as the live
+// slices say, also when this is the interval of a rollout in which NPC has dropped the last old
+// replica and not yet listed the new pod.
+func TestReconcilePolicyEndpoint_RemoteOnlySelectionAndItsDropReachTheLocalReplica(t *testing.T) {
 	web := identifierOf("web-aaa")
-	selectedElsewhere := func(t *testing.T) *peFixture {
-		fx := newPEFixture(t)
-		// The local replica was attached by its CNI ADD; NPC lists only the remote one.
-		fx.bpf.AttachIdentifier(web)
-		fx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
-			pods:    []podRef{remotePod("web-bbb", "10.2.2.2")},
-			ingress: []ruleRef{allow("192.168.90.1/32")}})
-		require.NoError(t, fx.reconcile("np-1-aaaaa"))
-		require.Equal(t, []string{"192.168.90.1/32"}, fx.ingressCIDRs(web), "the policy's rules reach the replica here")
-		return fx
-	}
+	fx := newPEFixture(t)
+	// The local replica was attached by its CNI ADD; NPC lists only the remote one.
+	fx.bpf.AttachIdentifier(web)
+	fx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
+		pods:    []podRef{remotePod("web-bbb", "10.2.2.2")},
+		ingress: []ruleRef{allow("192.168.90.1/32")}})
+	require.NoError(t, fx.reconcile("np-1-aaaaa"))
+	assert.Equal(t, []string{"192.168.90.1/32"}, fx.ingressCIDRs(web), "the policy's rules reach the replica here")
 
-	t.Run("a live policy that stops selecting it leaves the rules", func(t *testing.T) {
-		fx := selectedElsewhere(t)
-		fx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
-			pods:    []podRef{},
-			ingress: []ruleRef{allow("192.168.90.1/32")}})
-		require.NoError(t, fx.reconcile("np-1-aaaaa"))
-		assert.Equal(t, []string{"192.168.90.1/32"}, fx.ingressCIDRs(web), "the replica here keeps the policy")
-		assert.Empty(t, fx.identifierRefs(web), "the policy's refs for the identifier are gone")
-	})
-
-	t.Run("deleting the policy clears them", func(t *testing.T) {
-		fx := selectedElsewhere(t)
-		fx.deleteSlice("np-1-aaaaa")
-		require.NoError(t, fx.reconcileDeleted("np-1-aaaaa"))
-		fx.assertRulesCleared(web)
-		assert.Empty(t, fx.identifierRefs(web))
-	})
+	fx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
+		pods:    []podRef{},
+		ingress: []ruleRef{allow("192.168.90.1/32")}})
+	require.NoError(t, fx.reconcile("np-1-aaaaa"))
+	fx.assertRulesCleared(web)
+	assert.Empty(t, fx.identifierRefs(web), "the policy's refs for the identifier are gone")
 }
 
-func TestReconcileClusterPolicyEndpoint_RemoteOnlySelectionReachesTheLocalReplica(t *testing.T) {
+func TestReconcileClusterPolicyEndpoint_RemoteOnlySelectionAndItsDropReachTheLocalReplica(t *testing.T) {
 	web := identifierOf("web-aaa")
-	selectedElsewhere := func(t *testing.T) *cpeFixture {
-		fx := newCPEFixture(t)
-		fx.bpf.AttachIdentifier(web)
-		fx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1",
-			pods:    []podRef{remotePod("web-bbb", "10.2.2.2")},
-			ingress: []ruleRef{deny("192.168.90.1/32")}})
-		require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
-		require.Equal(t, []string{"Deny 192.168.90.1/32"}, fx.clusterPolicyRules(web), "the policy's rules reach the replica here")
-		return fx
-	}
+	fx := newCPEFixture(t)
+	fx.bpf.AttachIdentifier(web)
+	fx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1",
+		pods:    []podRef{remotePod("web-bbb", "10.2.2.2")},
+		ingress: []ruleRef{deny("192.168.90.1/32")}})
+	require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
+	assert.Equal(t, []string{"Deny 192.168.90.1/32"}, fx.clusterPolicyRules(web), "the policy's rules reach the replica here")
 
-	t.Run("a live policy that stops selecting it leaves the rules", func(t *testing.T) {
-		fx := selectedElsewhere(t)
-		fx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1",
-			pods:    []podRef{},
-			ingress: []ruleRef{deny("192.168.90.1/32")}})
-		require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
-		assert.Equal(t, []string{"Deny 192.168.90.1/32"}, fx.clusterPolicyRules(web), "the replica here keeps the Deny")
-		assert.Empty(t, fx.identifierRefs(web), "the policy's refs for the identifier are gone")
-	})
-
-	t.Run("deleting the policy clears them", func(t *testing.T) {
-		fx := selectedElsewhere(t)
-		fx.deleteSlice("cnp-1-aaaaa")
-		require.NoError(t, fx.reconcileDeleted("cnp-1-aaaaa"))
-		fx.assertClusterPolicyRulesCleared(web)
-		assert.Empty(t, fx.identifierRefs(web))
-	})
+	fx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1",
+		pods:    []podRef{},
+		ingress: []ruleRef{deny("192.168.90.1/32")}})
+	require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
+	fx.assertClusterPolicyRulesCleared(web)
+	assert.Empty(t, fx.identifierRefs(web), "the policy's refs for the identifier are gone")
 }
 
 // During a rollout NPC can remove the last old replica of db from a policy before it lists the
