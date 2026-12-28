@@ -70,6 +70,12 @@ type server struct {
 	rpc.UnimplementedNPBackendServer
 }
 
+// NewNPBackendServer returns the service the CNI plugin calls on pod add and delete.
+func NewNPBackendServer(policyReconciler *controllers.PolicyEndpointsReconciler,
+	clusterPolicyReconciler *controllers.ClusterPolicyEndpointsReconciler) rpc.NPBackendServer {
+	return &server{policyReconciler: policyReconciler, clusterPolicyReconciler: clusterPolicyReconciler}
+}
+
 // EnforceNpToPod processes CNI Enforce NP network request
 func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (*rpc.EnforceNpReply, error) {
 	// If NPA is disabled, controllers are nil. The gRPC server still runs to serve CNI requests,
@@ -110,6 +116,12 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 	if err != nil {
 		log().Errorf("Attaching eBPF probe failed for pod: %s namespace: %s, error: %v", in.K8S_POD_NAME, in.K8S_POD_NAMESPACE, err)
 		return nil, err
+	}
+	// A pass that ran while this ADD derived its rules is overwritten by them, so queue a pass
+	// that runs after the ADD, on every return path.
+	if isFirstPodInPodIdentifier {
+		defer s.policyReconciler.QueueProgramming(podIdentifier)
+		defer s.clusterPolicyReconciler.QueueProgramming(podIdentifier)
 	}
 	var ingressPodState, egressPodState int
 
@@ -265,7 +277,7 @@ func RunRPCHandler(policyReconciler *controllers.PolicyEndpointsReconciler, clus
 		return nil, errors.Wrap(err, "network policy agent: failed to listen on unix socket")
 	}
 	grpcServer := grpc.NewServer()
-	rpc.RegisterNPBackendServer(grpcServer, &server{policyReconciler: policyReconciler, clusterPolicyReconciler: clusterPolicyReconciler})
+	rpc.RegisterNPBackendServer(grpcServer, NewNPBackendServer(policyReconciler, clusterPolicyReconciler))
 	healthServer := health.NewServer()
 	// No need to ever change this to HealthCheckResponse_NOT_SERVING since it's a local service only
 	healthServer.SetServingStatus(grpcHealthServiceName, healthpb.HealthCheckResponse_SERVING)

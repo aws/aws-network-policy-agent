@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	policyk8sawsv1 "github.com/aws/aws-network-policy-agent/api/v1alpha1"
+	"github.com/aws/aws-network-policy-agent/pkg/ebpf"
 	fwrp "github.com/aws/aws-network-policy-agent/pkg/fwruleprocessor"
+	"github.com/aws/aws-network-policy-agent/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -61,19 +63,20 @@ func cpeTGPeerPortsOf(t *testing.T, rules []fwrp.EbpfFirewallRules) []string {
 	return out
 }
 
-// deriveCPERules registers every parent against one reconciler, the way a separate reconcile of
-// each policy would, then derives one podIdentifier from the accumulated map.
+// deriveCPERules records every parent against one reconciler, the way a separate reconcile of
+// each policy would, then derives the rules for one podIdentifier the way a programming pass does.
 func deriveCPERules(t *testing.T, cpes map[string]*policyk8sawsv1.ClusterPolicyEndpoint,
 	parents []string, podIdentifier string) []fwrp.EbpfFirewallRules {
 	t.Helper()
-	r := NewClusterPolicyEndpointsReconciler(&cacheReader{cpes: cpes}, benchNodeIP, nil)
+	r := newTestClusterPolicyEndpointsReconciler(t, &cacheReader{cpes: cpes}, benchNodeIP, &ebpf.MockBpfClient{})
 	ctx := context.Background()
 	for _, parent := range parents {
-		_, _, _, _, _, err := r.deriveTargetPodsForParentCNP(ctx, parent, "")
+		_, err := r.reconcileClusterNetworkPolicy(ctx, parent)
 		require.NoError(t, err)
 	}
-	ingress, _, err := r.deriveClusterPolicyIngressAndEgressFirewallRules(ctx, podIdentifier, "", false)
+	clusterPolicyEndpoints, err := r.clusterPolicyEndpointsOf(ctx, podIdentifier, r.clusterPolicyEndpointRefs(podIdentifier))
 	require.NoError(t, err)
+	ingress, _ := r.deriveClusterPolicyFirewallRules(clusterPolicyEndpoints)
 	return ingress
 }
 
@@ -199,4 +202,23 @@ func TestDeriveClusterPolicyFirewallRules_TargetGroupsKeepPriority(t *testing.T)
 	rules = deriveCPERules(t, cpes, []string{"cnp"}, "pb@ns")
 	require.Len(t, rules, 1)
 	assert.Equal(t, 10+fwrp.BASELINE_TIER_PRIORITY_OFFSET, rules[0].Priority)
+}
+
+// The CNI ADD path derives a new pod's cluster-policy rules from the same ClusterPolicyEndpoints,
+// so it applies the same groups.
+func TestDeriveClusterPolicyFireWallRulesPerPodIdentifier_TargetGroups(t *testing.T) {
+	podA := cpeTGPod("pa-1", "172.16.0.1")
+	podB := cpeTGPod("pb-1", "172.16.0.2")
+	cpes := map[string]*policyk8sawsv1.ClusterPolicyEndpoint{
+		"cnp-aaaa": cpeTG("cnp-aaaa", "cnp", "g1", "10.1.0.0/16", []policyk8sawsv1.PodEndpoint{podA}, 8080),
+		"cnp-bbbb": cpeTG("cnp-bbbb", "cnp", "g2", "10.1.0.0/16", []policyk8sawsv1.PodEndpoint{podB}, 9090),
+	}
+	// What stage 1 records for pa: every live slice of the policy that selects it.
+	r := &ClusterPolicyEndpointsReconciler{k8sClient: &cacheReader{cpes: cpes}}
+	r.podIdentifierToClusterPolicyEndpointMap.Store("pa@ns", []utils.PolicyEndpointRef{
+		{Name: "cnp-aaaa", Parent: "cnp"}, {Name: "cnp-bbbb", Parent: "cnp"}})
+
+	ingress, _, err := r.DeriveClusterPolicyFireWallRulesPerPodIdentifier(context.Background(), "pa@ns")
+	require.NoError(t, err)
+	assert.Equal(t, []int32{8080}, cpeTGPortsOf(t, ingress))
 }

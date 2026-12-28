@@ -45,7 +45,9 @@ type ControllerConfig struct {
 	LogFileMaxSize int
 	// Count of rotated Network Policy Agent local log files
 	LogFileMaxBackups int
-	// MaxConcurrentReconciles specifies the max number of reconcile loops
+	// MaxConcurrentReconciles is accepted so that configurations that set it keep starting, but
+	// nothing reads it. Each policy controller programs pod identifiers' eBPF maps on one worker
+	// (programmingWorkerCount in controllers/programming.go).
 	MaxConcurrentReconciles int
 	// Enable Policy decision logs. Set by --enable-policy-event-logs for true and deny-only.
 	EnablePolicyEventLogs bool
@@ -84,7 +86,7 @@ func (cfg *ControllerConfig) BindFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&cfg.LogFileMaxBackups, flagLogFileMaxBackups, defaultLogFileMaxBackups, ""+
 		"Set the controller maximum number of rotated log files to retain")
 	fs.IntVar(&cfg.MaxConcurrentReconciles, flagMaxConcurrentReconciles, defaultMaxConcurrentReconciles, ""+
-		"Maximum number of concurrent reconcile loops")
+		"Ignored: each policy controller programs eBPF maps on one worker")
 	// A bare --enable-policy-event-logs means true, like a bool flag. Other values need the
 	// = form. ParseArgs rejects "--enable-policy-event-logs deny-only", which would
 	// otherwise parse as true and leave deny-only as an ignored argument.
