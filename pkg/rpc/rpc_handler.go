@@ -17,6 +17,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"time"
 
 	"github.com/aws/aws-network-policy-agent/controllers"
 	"github.com/aws/aws-network-policy-agent/pkg/ebpf"
@@ -61,6 +62,8 @@ func seedPodState(bpfClient ebpf.BpfClient, podIdentifier string, ingressState, 
 
 const (
 	grpcHealthServiceName = "grpc.health.v1.np-agent"
+	// indexSeedWait bounds how long an ADD waits for a running index seed.
+	indexSeedWait = time.Second
 )
 
 // server controls RPC service responses.
@@ -128,6 +131,8 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 
 	// Check if there are active policies against the new pod and if there are other pods on the local node that share
 	// the eBPF firewall maps with the newly launched pod, if already present we can skip the map update and return
+	// The result is not needed: the cache read below decides, as it does on main if the bound passes.
+	s.policyReconciler.WaitForIndexSeed(ctx, indexSeedWait)
 	policiesAvailableInLocalCache := s.policyReconciler.ArePoliciesAvailableInLocalCache(podIdentifier)
 	clusterPolicyAvailableInLocalCache := s.clusterPolicyReconciler.ArePoliciesAvailableInLocalCache(podIdentifier)
 
