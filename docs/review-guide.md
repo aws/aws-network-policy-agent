@@ -695,6 +695,7 @@ Integration suites live in `test/integration/<suite>/`, one ginkgo suite per dir
 | `clusternetworkpolicy` | yes (`:125-127`) | no |
 | `restart` | yes when `RUN_RESTART_TESTS=true`, the default since #821, before `agentflags` (`:129-131`) | yes since #821, before `agentflags` (at this change: `:45`) |
 | `agentflags` | yes when `RUN_AGENT_FLAGS_TESTS=true`, the default, after `restart` and before `strict` (`run_suite_restoring_agent_args`) | yes, before `strict` (`run_suite_restoring_agent_args`) |
+| `upgrade` | yes when `RUN_UPGRADE_TESTS=true`, the default, after `agentflags` and before `strict` (`run_upgrade_suite`) | no |
 | `strict` | yes, last (`:133-139`) | yes, last (`:41-43`) |
 | `leak`, `upgrade`, `soak/port-reuse` | not run by any script or workflow | no |
 

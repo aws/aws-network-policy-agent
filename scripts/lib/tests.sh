@@ -108,10 +108,12 @@ function run_performance_tests(){
 
 # Runs a prebuilt ginkgo suite binary (test/build/*.test) against the cluster.
 # Records any failure in TEST_FAILED (instead of aborting) so the remaining
-# suites still run. Callers must initialize TEST_FAILED="false".
+# suites still run. Callers must initialize TEST_FAILED="false". Arguments after
+# the timeout are passed to the suite as flags.
 function run_ginkgo_suite(){
     local suite_binary="$1"
     local timeout="${2:-15m}"
+    local extra_flags=("${@:3}")
     : "${GINKGO_TEST_BUILD_DIR:?run_ginkgo_suite requires GINKGO_TEST_BUILD_DIR}"
     : "${CLUSTER_NAME:?run_ginkgo_suite requires CLUSTER_NAME}"
     : "${KUBE_CONFIG_PATH:?run_ginkgo_suite requires KUBE_CONFIG_PATH}"
@@ -131,7 +133,8 @@ function run_ginkgo_suite(){
         --cluster-kubeconfig="$KUBE_CONFIG_PATH" \
         --cluster-name="$CLUSTER_NAME" \
         ${registry_flag[@]+"${registry_flag[@]}"} \
-        --ip-family="$IP_FAMILY" || TEST_FAILED="true"
+        --ip-family="$IP_FAMILY" \
+        ${extra_flags[@]+"${extra_flags[@]}"} || TEST_FAILED="true"
 }
 
 # Switches the aws-node daemonset to strict network policy enforcement and
@@ -166,6 +169,56 @@ function restore_agent_args(){
     echo "Restore the agent args saved before the suite"
     kubectl patch daemonset aws-node -n kube-system --type=strategic -p \
         "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"aws-eks-nodeagent\",\"args\":${AGENT_ARGS_BEFORE_SUITE}}]}}}}"
+
+    echo "Check aws-node daemonset status"
+    kubectl rollout status ds/aws-node -n kube-system --timeout=300s
+}
+
+# The annotation eks-test-cluster.sh install puts on the aws-node daemonset: the
+# agent image the vpc-cni addon ships, read before the image under test replaces it.
+ADDON_AGENT_IMAGE_ANNOTATION="npa-test/addon-agent-image"
+
+# Prints the agent image the addon ships: UPGRADE_FROM_IMAGE if set, otherwise the
+# annotation. Prints nothing if neither is there.
+function addon_agent_image(){
+    if [[ -n "${UPGRADE_FROM_IMAGE:-}" ]]; then
+        echo "$UPGRADE_FROM_IMAGE"
+        return
+    fi
+    kubectl get daemonset aws-node -n kube-system -o json \
+        | jq -r --arg k "$ADDON_AGENT_IMAGE_ANNOTATION" '.metadata.annotations[$k] // empty'
+}
+
+# Runs the upgrade suite, which upgrades the agent from the addon's image to the
+# image under test and rolls it back, with about seven rollouts. It changes the
+# image on the aws-node daemonset and puts it back when it finishes. A run killed
+# or timed out before then leaves another image for every suite after it, so this
+# saves the image first and restores it after the suite, or on exit if the script
+# stops mid-suite.
+function run_upgrade_suite(){
+    local timeout="${1:-45m}"
+    local from_image
+    from_image=$(addon_agent_image)
+    if [[ -z "$from_image" ]]; then
+        echo "The upgrade suite needs the agent image the vpc-cni addon ships as its from image." >&2
+        echo "Set UPGRADE_FROM_IMAGE, or install with eks-test-cluster.sh install, which records it" >&2
+        echo "in the $ADDON_AGENT_IMAGE_ANNOTATION annotation on the aws-node daemonset." >&2
+        TEST_FAILED="true"
+        return
+    fi
+    AGENT_IMAGE_BEFORE_SUITE=$(kubectl get daemonset aws-node -n kube-system \
+        -o jsonpath='{.spec.template.spec.containers[?(@.name=="aws-eks-nodeagent")].image}')
+    trap restore_agent_image EXIT
+
+    run_ginkgo_suite upgrade.test "$timeout" "--upgrade-from-image=$from_image"
+
+    restore_agent_image
+    trap - EXIT
+}
+
+function restore_agent_image(){
+    echo "Restore the agent image saved before the suite"
+    kubectl set image daemonset/aws-node -n kube-system aws-eks-nodeagent="$AGENT_IMAGE_BEFORE_SUITE"
 
     echo "Check aws-node daemonset status"
     kubectl rollout status ds/aws-node -n kube-system --timeout=300s

@@ -89,6 +89,8 @@ test: manifests generate fmt vet envtest ## Run tests.
 	@assets="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" && test -n "$$assets" || \
 		{ echo "ERROR: setup-envtest could not provide kubebuilder assets $(ENVTEST_K8S_VERSION)"; exit 1; }; \
 	KUBEBUILDER_ASSETS="$$assets" go test ./pkg/... ./controllers/... -v -coverprofile=coverage.txt -covermode=atomic
+	# The upgrade suite's helpers need no cluster; its cluster spec is skipped here.
+	go test ./test/integration/upgrade/ -skip '^TestAgentUpgrade$$' -v
 
 ##@ Build
 

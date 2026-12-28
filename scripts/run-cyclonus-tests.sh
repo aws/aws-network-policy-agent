@@ -11,6 +11,8 @@
 # RUN_CLUSTER_NETWORK_POLICY_TESTS: Optional, defaults to true. Runs the ClusterNetworkPolicy suite (requires the CNP CRD + CNP-capable controller on the cluster)
 # RUN_RESTART_TESTS: Optional, defaults to true. Runs the agent restart suite (needs AL2023 or newer nodes since it runs aws-eks-na-cli on the host)
 # RUN_AGENT_FLAGS_TESTS: Optional, defaults to true. Runs the agentflags suite (changes the agent's args on aws-node and restores them, so it runs after the suites above and before strict)
+# RUN_UPGRADE_TESTS: Optional, defaults to true. Runs the agent upgrade suite, which moves the agent from the vpc-cni addon's image to the image on aws-node and back (about seven rollouts, 45m timeout) and restores the image when it finishes, so it runs after the suites above and before strict
+# UPGRADE_FROM_IMAGE: Optional. The agent image to upgrade from. Defaults to the one eks-test-cluster.sh install recorded from the addon; the suite fails if there is neither
 # ADDON_VERSION: Optional, defaults to the latest version
 # ENDPOINT: Optional
 # DEPLOY_NETWORK_POLICY_CONTROLLER_ON_DATAPLANE: false
@@ -47,6 +49,7 @@ source "${DIR}/lib/tests.sh"
 : "${RUN_CLUSTER_NETWORK_POLICY_TESTS:="true"}"
 : "${RUN_RESTART_TESTS:="true"}"
 : "${RUN_AGENT_FLAGS_TESTS:="true"}"
+: "${RUN_UPGRADE_TESTS:="true"}"
 : "${K8S_VERSION:=""}"
 : "${TEST_IMAGE_REGISTRY:="registry.k8s.io"}"
 : "${DEPLOY_NETWORK_POLICY_CONTROLLER_ON_DATAPLANE:="false"}"
@@ -138,6 +141,10 @@ fi
 
 if [[ $RUN_AGENT_FLAGS_TESTS == "true" ]]; then
     run_suite_restoring_agent_args agentflags.test 15m
+fi
+
+if [[ $RUN_UPGRADE_TESTS == "true" ]]; then
+    run_upgrade_suite 45m
 fi
 
 if [[ $ENABLE_STRICT_MODE == "true" ]]; then
