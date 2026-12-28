@@ -1777,3 +1777,44 @@ func TestClusterPolicyEndpointSlices_DeleteOfUnseenSliceIsNoop(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []string{shared}, got)
 }
+
+// Cluster-policy counterpart of TestPolicySlices_DeleteFlowDropsTheParentsSiblingRules: a
+// sibling slice's Deny must not stay on a local pod its CNP no longer lists.
+func TestClusterPolicySlices_DeleteFlowDropsTheParentsSiblingRules(t *testing.T) {
+	web := identifierOf("web-aaa") // web-bbb, on the other node, shares the identifier
+	for _, otherPolicy := range []bool{true, false} {
+		name := "no other policy selects the pod"
+		if otherPolicy {
+			name = "another policy still selects the pod"
+		}
+		t.Run(name, func(t *testing.T) {
+			fx := newCPEFixture(t)
+			slices := []sliceSpec{
+				{name: "cnp-1-aaaaa", parent: "cnp-1", pods: []podRef{localPod("web-aaa", "10.1.1.1")},
+					ingress: []ruleRef{deny("192.168.90.1/32")}},
+				{name: "cnp-1-bbbbb", parent: "cnp-1", pods: []podRef{remotePod("web-bbb", "10.1.2.1")},
+					ingress: []ruleRef{deny("192.168.90.2/32")}},
+			}
+			if otherPolicy {
+				slices = append(slices, sliceSpec{name: "cnp-2-aaaaa", parent: "cnp-2",
+					pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{deny("192.168.90.9/32")}})
+			}
+			fx.setSlices(slices...)
+			fx.reconcileAll()
+			require.Contains(t, fx.clusterPolicyRules(web), "Deny 192.168.90.2/32", "setup: the sibling's Deny applies while cnp-1 lists the local pod")
+
+			fx.setSlices(slices[1:]...)
+			fx.reset()
+			require.NoError(t, fx.reconcileDeleted("cnp-1-aaaaa"))
+
+			assert.Contains(t, refNames(fx.identifierRefs(web)), "cnp-1-bbbbb",
+				"the sibling still selects the identifier on another node, so its entry stays")
+			if otherPolicy {
+				assert.Equal(t, []string{"Deny 192.168.90.9/32"}, fx.clusterPolicyRules(web),
+					"only cnp-2's Deny applies; cnp-1 no longer lists the local pod")
+			} else {
+				fx.assertClusterPolicyRulesCleared(web)
+			}
+		})
+	}
+}
