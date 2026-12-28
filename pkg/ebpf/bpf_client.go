@@ -670,6 +670,12 @@ func (l *bpfClient) recoverBPFState(bpfTCClient tc.BpfTc, eBPFSDKClient goelf.Bp
 			if ok {
 				peBPFContext = value.(BPFContext)
 			}
+			if name := missingRequiredMap(bpfEntry, direction); name != "" {
+				log().Errorf("Recovered %s program for %s lacks map %s, dropping it", direction, podIdentifier, name)
+				sdkAPIErr.WithLabelValues("recoverBPFState-MissingMap").Inc()
+				closeRecoveredObjects(bpfEntry, direction)
+				continue
+			}
 			if direction == "ingress" && !updateIngressProbe {
 				peBPFContext.ingressPgmInfo = bpfEntry
 				ingressVal, found := bpfEntry.Maps[utils.TC_INGRESS_MAP]
@@ -792,15 +798,13 @@ func (l *bpfClient) recoverBPFState(bpfTCClient tc.BpfTc, eBPFSDKClient goelf.Bp
 }
 
 func (l *bpfClient) ReAttachEbpfProbes() error {
-	state := DEFAULT_ALLOW
-	if utils.IsStrictMode(l.networkPolicyMode) {
-		state = DEFAULT_DENY
-	}
+	state := defaultPodState(l.networkPolicyMode)
 
 	// The ClusterNetworkPolicy tier is only ever POLICIES_APPLIED (a CNP applied) or DEFAULT_ALLOW (no CNP), it is never DEFAULT_DENY (even in strict mode).
 	// Thus: Seed the cluster-policy pod-state key with DEFAULT_ALLOW.
 	cpState := DEFAULT_ALLOW
 
+	var errs []error
 	for interfaceName, pinPath := range l.interfaceNametoIngressPinPath {
 		podIdentifier, _ := utils.GetPodIdentifierFromBPFPinPath(pinPath)
 		log().Infof("ReattachEbpfProbes attaching ingress for %s interface %s", podIdentifier, interfaceName)
@@ -814,15 +818,12 @@ func (l *bpfClient) ReAttachEbpfProbes() error {
 			}
 		}
 		log().Infof("Updating ingress_pod_state map for podIdentifier: %s, networkPolicyMode: %s", podIdentifier, l.networkPolicyMode)
-		err = l.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, state, true, false)
-		if err != nil {
-			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
+		if err = l.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, state, true, false); err != nil {
+			errs = append(errs, err)
 		}
-		err = l.UpdatePodStateEbpfMaps(podIdentifier, CLUSTER_POLICY_POD_STATE_MAP_KEY, cpState, true, false)
-		if err != nil {
-			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
+		if err = l.UpdatePodStateEbpfMaps(podIdentifier, CLUSTER_POLICY_POD_STATE_MAP_KEY, cpState, true, false); err != nil {
+			errs = append(errs, err)
 		}
-
 	}
 
 	for interfaceName, pinPath := range l.interfaceNametoEgressPinPath {
@@ -837,19 +838,44 @@ func (l *bpfClient) ReAttachEbpfProbes() error {
 				continue
 			}
 		}
-
 		log().Infof("Updating egress_pod_state map for podIdentifier: %s, networkPolicyMode: %s", podIdentifier, l.networkPolicyMode)
-		err = l.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, state, false, true)
-		if err != nil {
-			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
+		if err = l.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, state, false, true); err != nil {
+			errs = append(errs, err)
 		}
-
-		err = l.UpdatePodStateEbpfMaps(podIdentifier, CLUSTER_POLICY_POD_STATE_MAP_KEY, cpState, false, true)
-		if err != nil {
-			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
+		if err = l.UpdatePodStateEbpfMaps(podIdentifier, CLUSTER_POLICY_POD_STATE_MAP_KEY, cpState, false, true); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return nil
+
+	errs = append(errs, l.seedMissingPodState())
+	return errors.Join(errs...)
+}
+
+// seedMissingPodState creates the default pod_state entries (network policy key
+// and cluster policy key) wherever a loaded program lacks them. Existing entries
+// are left untouched; the reconcilers rewrite the state for policy-selected pods.
+func (l *bpfClient) seedMissingPodState() error {
+	state := defaultPodState(l.networkPolicyMode)
+	var errs []error
+	l.policyEndpointeBPFContext.Range(func(k, _ any) bool {
+		podIdentifier := k.(string)
+		for _, kv := range [][2]int{{POD_STATE_MAP_KEY, state}, {CLUSTER_POLICY_POD_STATE_MAP_KEY, DEFAULT_ALLOW}} {
+			if err := l.CreatePodStateEbpfEntryIfNotExists(podIdentifier, kv[0], kv[1]); err != nil {
+				errs = append(errs, fmt.Errorf("seed pod_state key %d for %s: %w", kv[0], podIdentifier, err))
+			}
+		}
+		return true
+	})
+	return errors.Join(errs...)
+}
+
+// defaultPodState is the network-policy pod_state for a pod no policy selects:
+// DEFAULT_DENY in strict mode, DEFAULT_ALLOW otherwise.
+func defaultPodState(mode string) int {
+	if utils.IsStrictMode(mode) {
+		return DEFAULT_DENY
+	}
+	return DEFAULT_ALLOW
 }
 
 func (l *bpfClient) GetNetworkPolicyMode() string {
@@ -1463,6 +1489,30 @@ func closeLoadedObjects(progInfo map[string]goelf.BpfData, loadedMaps map[string
 	}
 }
 
+// closeRecoveredObjects closes the program and per-pod map FDs of a recovered
+// entry the agent does not keep. Global map FDs stay open; the SDK cache shares them.
+func closeRecoveredObjects(d goelf.BpfData, direction string) {
+	if d.Program.ProgFD > 0 {
+		closeFD(d.Program.ProgFD)
+	}
+	for _, name := range utils.NamespacedBPFMapsForDirection(direction) {
+		if m, ok := d.Maps[name]; ok && m.MapFD > 0 {
+			closeFD(int(m.MapFD))
+		}
+	}
+}
+
+// missingRequiredMap returns the first map the direction's program needs
+// that d lacks or has with FD 0, or "" when all are present.
+func missingRequiredMap(d goelf.BpfData, direction string) string {
+	for _, name := range utils.NamespacedBPFMapsForDirection(direction) {
+		if m, ok := d.Maps[name]; !ok || m.MapFD == 0 {
+			return name
+		}
+	}
+	return ""
+}
+
 func (l *bpfClient) loadBPFProgram(fileName string, direction string,
 	podIdentifier string) (map[string]goelf.BpfData, int, error) {
 
@@ -1503,13 +1553,10 @@ func (l *bpfClient) loadBPFProgram(fileName string, direction string,
 		return nil, -1, fmt.Errorf("program loaded but has no associated maps for pod %s direction %s progFD %d", podIdentifier, direction, progFD)
 	}
 
-	for _, name := range utils.NamespacedBPFMapsForDirection(direction) {
-		m, ok := bpfData.Maps[name]
-		if !ok || m.MapFD == 0 {
-			sdkAPIErr.WithLabelValues("LoadBpfFile-MissingMap").Inc()
-			closeLoadedObjects(progInfo, loadedMaps, podIdentifier)
-			return nil, -1, fmt.Errorf("program loaded missing map %s for pod %s direction %s", name, podIdentifier, direction)
-		}
+	if name := missingRequiredMap(bpfData, direction); name != "" {
+		sdkAPIErr.WithLabelValues("LoadBpfFile-MissingMap").Inc()
+		closeLoadedObjects(progInfo, loadedMaps, podIdentifier)
+		return nil, -1, fmt.Errorf("program loaded missing map %s for pod %s direction %s", name, podIdentifier, direction)
 	}
 
 	log().Infof("Prog Load Succeeded for %s, progFD: %d, pinpath: %s, maps: %d", direction, progFD, pinPath, len(bpfData.Maps))
