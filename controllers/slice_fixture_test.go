@@ -411,6 +411,8 @@ type peFixture struct {
 	sliceNamespaces map[string]string
 	// getErr makes Get fail for the named PEs, modelling an API error while deriving rules.
 	getErr       map[string]error
+	listErr      error
+	listHook     func()
 	sliceParents map[string]string
 }
 
@@ -433,6 +435,12 @@ func newPEFixture(t *testing.T) *peFixture {
 	mockClient.EXPECT().
 		List(gomock.Any(), gomock.AssignableToTypeOf(&policyk8sawsv1.PolicyEndpointList{}), gomock.Any()).
 		DoAndReturn(func(_ context.Context, list *policyk8sawsv1.PolicyEndpointList, opts ...client.ListOption) error {
+			if fx.listHook != nil {
+				fx.listHook()
+			}
+			if fx.listErr != nil {
+				return fx.listErr
+			}
 			listOpts := &client.ListOptions{}
 			for _, o := range opts {
 				o.ApplyToList(listOpts)
@@ -543,6 +551,7 @@ func (fx *peFixture) assertRulesCleared(podIdentifier string) {
 }
 
 func (fx *peFixture) reconcile(name string) error {
+	fx.r.indexSeeded.Store(true)
 	pe := fx.store[name]
 	return fx.r.reconcilePolicyEndpoint(context.TODO(), &pe)
 }
