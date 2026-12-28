@@ -231,18 +231,14 @@ func (r *ClusterPolicyEndpointsReconciler) selectedPods(clusterPolicyEndpoints [
 // maps were written, is returned so the identifier is retried: on this path a missed write can
 // leave a required Deny rule unapplied.
 func (r *ClusterPolicyEndpointsReconciler) programIdentifier(ctx context.Context, podIdentifier string) error {
-	changes := r.programmingLatency.begin(podIdentifier)
+	r.programmingLatency.begin(podIdentifier)
 	pass, err := r.programIdentifierMaps(ctx, podIdentifier)
+	// See the PolicyEndpoint programmer: a pass that skipped every attach lands nothing.
+	r.programmingLatency.finish(podIdentifier, err == nil && (pass.wrote || pass.skipped == 0), pass.wrote)
 	if err != nil {
 		log().Errorf("Programming cluster policies for podIdentifier %s failed, will retry: %v", podIdentifier, err)
 		return err
 	}
-	// Pods that cannot attach yet are not retried, since retrying cannot help, but they are
-	// local and a later pass can still program them; that pass reports the latency.
-	if !pass.wrote && pass.skipped > 0 {
-		return nil
-	}
-	r.programmingLatency.finish(podIdentifier, changes, pass.wrote)
 	return nil
 }
 

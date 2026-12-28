@@ -95,109 +95,95 @@ func newTestLatencyTracker() (*programmingLatencyTracker, prometheus.Histogram) 
 	return newProgrammingLatencyTracker(histogram), histogram
 }
 
-// pass runs one successful programming pass for podIdentifier.
+// pass runs one programming pass for podIdentifier that lands its changes.
 func pass(tracker *programmingLatencyTracker, podIdentifier string, wrote bool) {
-	tracker.finish(podIdentifier, tracker.begin(podIdentifier), wrote)
+	tracker.begin(podIdentifier)
+	tracker.finish(podIdentifier, true, wrote)
 }
 
 func TestProgrammingLatencyTracker(t *testing.T) {
 	triggeredAt := time.Now().Add(-2 * time.Second)
 
-	t.Run("one sample once every queued identifier is programmed", func(t *testing.T) {
+	t.Run("each identifier's pass records a sample", func(t *testing.T) {
 		tracker, histogram := newTestLatencyTracker()
 		tracker.track(triggeredAt, []string{"a@ns", "b@ns"})
 
 		pass(tracker, "a@ns", true)
-		assert.Equal(t, uint64(0), histSampleCount(t, histogram), "b@ns has not landed yet")
-		pass(tracker, "b@ns", true)
 		assert.Equal(t, uint64(1), histSampleCount(t, histogram))
+		pass(tracker, "b@ns", true)
+		assert.Equal(t, uint64(2), histSampleCount(t, histogram))
 
 		pass(tracker, "a@ns", true)
-		pass(tracker, "b@ns", true)
-		assert.Equal(t, uint64(1), histSampleCount(t, histogram), "later passes do not re-observe a landed change")
-		assert.Empty(t, tracker.pending, "nothing is left pending")
+		assert.Equal(t, uint64(2), histSampleCount(t, histogram), "a pass with nothing waiting records nothing")
+		assert.Empty(t, tracker.waiting, "nothing is left waiting")
 	})
 
-	t.Run("a failed pass defers the sample to the retry that lands it", func(t *testing.T) {
+	t.Run("a pass that does not land leaves its changes for the next pass", func(t *testing.T) {
 		tracker, histogram := newTestLatencyTracker()
 		tracker.track(triggeredAt, []string{"a@ns"})
 
-		// Failed passes call begin but never finish.
-		tracker.begin("a@ns")
-		tracker.begin("a@ns")
+		for i := 0; i < 2; i++ {
+			tracker.begin("a@ns")
+			tracker.finish("a@ns", false, false)
+		}
 		assert.Equal(t, uint64(0), histSampleCount(t, histogram))
 
 		pass(tracker, "a@ns", true)
 		require.Equal(t, uint64(1), histSampleCount(t, histogram))
-		m := &dto.Metric{}
-		require.NoError(t, histogram.Write(m))
-		assert.GreaterOrEqual(t, m.GetHistogram().GetSampleSum(), 2.0, "the sample covers the time since the trigger, retries included")
+		assert.GreaterOrEqual(t, histSampleSum(t, histogram), 2.0, "the sample covers the time since the trigger, retries included")
 	})
 
-	t.Run("a change with nothing written on this node is consumed without a sample", func(t *testing.T) {
+	t.Run("a pass that wrote nothing consumes its changes without a sample", func(t *testing.T) {
 		tracker, histogram := newTestLatencyTracker()
-		tracker.track(triggeredAt, []string{"a@ns", "b@ns"})
+		tracker.track(triggeredAt, []string{"a@ns"})
 
 		pass(tracker, "a@ns", false)
-		pass(tracker, "b@ns", false)
 		assert.Equal(t, uint64(0), histSampleCount(t, histogram))
-		assert.Empty(t, tracker.pending)
-	})
-
-	t.Run("one identifier writing is enough for the change to be measured", func(t *testing.T) {
-		tracker, histogram := newTestLatencyTracker()
-		tracker.track(triggeredAt, []string{"a@ns", "b@ns"})
-
-		pass(tracker, "a@ns", true)
-		pass(tracker, "b@ns", false)
-		assert.Equal(t, uint64(1), histSampleCount(t, histogram))
-	})
-
-	t.Run("a change that queued nothing is not tracked", func(t *testing.T) {
-		tracker, histogram := newTestLatencyTracker()
-		tracker.track(triggeredAt, nil)
-		assert.Empty(t, tracker.pending)
-		assert.Equal(t, uint64(0), histSampleCount(t, histogram))
+		assert.Empty(t, tracker.waiting)
 	})
 
 	t.Run("a change tracked during a pass waits for the next pass", func(t *testing.T) {
 		tracker, histogram := newTestLatencyTracker()
-		landing := tracker.begin("a@ns")
+		tracker.begin("a@ns")
 		tracker.track(triggeredAt, []string{"a@ns"})
-		tracker.finish("a@ns", landing, true)
+		tracker.finish("a@ns", true, true)
 		assert.Equal(t, uint64(0), histSampleCount(t, histogram), "the pass began before the change was queued")
 
 		pass(tracker, "a@ns", true)
 		assert.Equal(t, uint64(1), histSampleCount(t, histogram))
 	})
 
-	t.Run("two changes landed by one pass record one sample each", func(t *testing.T) {
+	t.Run("a change tracked during a pass that does not land joins the waiting ones", func(t *testing.T) {
 		tracker, histogram := newTestLatencyTracker()
 		tracker.track(triggeredAt, []string{"a@ns"})
+		tracker.begin("a@ns")
 		tracker.track(triggeredAt.Add(time.Second), []string{"a@ns"})
+		tracker.finish("a@ns", false, false)
 
 		pass(tracker, "a@ns", true)
-		assert.Equal(t, uint64(2), histSampleCount(t, histogram))
+		assert.Equal(t, uint64(1), histSampleCount(t, histogram))
+		assert.GreaterOrEqual(t, histSampleSum(t, histogram), 2.0, "measured from the older change")
 	})
 
-	t.Run("an identifier that never lands holds a bounded number of changes", func(t *testing.T) {
-		tracker, _ := newTestLatencyTracker()
-		for i := 0; i < 3*maxPendingChangesPerIdentifier; i++ {
-			tracker.track(triggeredAt, []string{"stuck@ns"})
-		}
-		assert.Len(t, tracker.pending["stuck@ns"], maxPendingChangesPerIdentifier)
-	})
-
-	t.Run("a change dropped by the bound while a pass runs takes no sample", func(t *testing.T) {
+	t.Run("changes waiting on one identifier take one sample from the oldest", func(t *testing.T) {
 		tracker, histogram := newTestLatencyTracker()
+		tracker.track(triggeredAt.Add(time.Second), []string{"a@ns"})
 		tracker.track(triggeredAt, []string{"a@ns"})
-		landed := tracker.begin("a@ns")
-		for i := 0; i < maxPendingChangesPerIdentifier; i++ {
-			tracker.track(triggeredAt, []string{"a@ns"})
+
+		pass(tracker, "a@ns", true)
+		assert.Equal(t, uint64(1), histSampleCount(t, histogram))
+		assert.GreaterOrEqual(t, histSampleSum(t, histogram), 2.0)
+	})
+
+	t.Run("an identifier that never lands holds one entry", func(t *testing.T) {
+		tracker, _ := newTestLatencyTracker()
+		for i := 0; i < 1000; i++ {
+			tracker.track(triggeredAt.Add(time.Duration(i)*time.Millisecond), []string{"stuck@ns"})
+			tracker.begin("stuck@ns")
+			tracker.finish("stuck@ns", false, false)
 		}
-		tracker.finish("a@ns", landed, true)
-		assert.Equal(t, uint64(0), histSampleCount(t, histogram), "the first change was dropped")
-		assert.Len(t, tracker.pending["a@ns"], maxPendingChangesPerIdentifier, "the newer changes wait for the next pass")
+		require.Len(t, tracker.waiting, 1)
+		assert.Equal(t, triggeredAt, tracker.waiting["stuck@ns"].oldest, "it keeps only the oldest trigger")
 	})
 
 	t.Run("negative latency (clock skew) is skipped", func(t *testing.T) {
@@ -206,7 +192,7 @@ func TestProgrammingLatencyTracker(t *testing.T) {
 
 		pass(tracker, "a@ns", true)
 		assert.Equal(t, uint64(0), histSampleCount(t, histogram))
-		assert.Empty(t, tracker.pending, "a skewed change is still consumed")
+		assert.Empty(t, tracker.waiting, "a skewed change is still consumed")
 	})
 }
 
@@ -267,7 +253,7 @@ func TestReconcile_ChangeIsTrackedBeforeItsIdentifiersAreQueued(t *testing.T) {
 		require.Equal(t, []string{"192.168.90.1/32"}, fx.ingressCIDRs(web), "the pass ran inside Add")
 		assert.Equal(t, uint64(1), histSampleCount(t, policyProgrammingLatency)-e2e, "E2E sample")
 		assert.Equal(t, uint64(1), setupSampleCount(t, "np-1-aaaaa")-setup, "setup sample")
-		assert.Empty(t, fx.r.programmingLatency.pending)
+		assert.Empty(t, fx.r.programmingLatency.waiting)
 	})
 
 	t.Run("cluster network policy", func(t *testing.T) {
@@ -283,7 +269,7 @@ func TestReconcile_ChangeIsTrackedBeforeItsIdentifiersAreQueued(t *testing.T) {
 		require.NoError(t, fx.r.reconcile(context.TODO(), cpeRequest("cnp-1-aaaaa", "cnp-1")))
 		require.Equal(t, []string{"Deny 192.168.90.1/32"}, fx.clusterPolicyRules(web), "the pass ran inside Add")
 		assert.Equal(t, uint64(1), histSampleCount(t, clusterPolicyProgrammingLatency)-e2e, "E2E sample")
-		assert.Empty(t, fx.r.programmingLatency.pending)
+		assert.Empty(t, fx.r.programmingLatency.waiting)
 	})
 }
 
@@ -306,4 +292,69 @@ func TestReconcileClusterPolicyEndpoint_DeletedSliceForgetsItsTriggerTime(t *tes
 	require.NoError(t, fx.reconcileDeleted("cnp-1-aaaaa"))
 	_, tracked = fx.r.lastObservedTriggerTimes.Load(req)
 	assert.False(t, tracked)
+}
+
+func histSampleSum(t *testing.T, h prometheus.Histogram) float64 {
+	t.Helper()
+	m := &dto.Metric{}
+	require.NoError(t, h.Write(m))
+	return m.GetHistogram().GetSampleSum()
+}
+
+// The E2E sample is per identifier: each pass that programs an identifier records the time since
+// the oldest change it was waiting on, without waiting for the change's other identifiers.
+func TestReconcile_E2ESamplePerIdentifierProgrammed(t *testing.T) {
+	web, api := identifierOf("web-aaa"), identifierOf("api-aaa")
+	pods := []podRef{localPod("web-aaa", "10.1.1.1"), localPod("api-aaa", "10.1.1.2")}
+	t.Run("network policy", func(t *testing.T) {
+		fx := newPEFixture(t)
+		fx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1", pods: pods, ingress: []ruleRef{allow("192.168.90.1/32")}})
+		pe := fx.store["np-1-aaaaa"]
+		pe.Annotations = triggerAnnotations(time.Now().Format(time.RFC3339Nano))
+		fx.store["np-1-aaaaa"] = pe
+		before := histSampleCount(t, policyProgrammingLatency)
+
+		require.NoError(t, fx.r.reconcile(context.TODO(), fx.request("np-1-aaaaa", "np-1")))
+		require.NoError(t, fx.r.programIdentifier(context.TODO(), web))
+		assert.Equal(t, uint64(1), histSampleCount(t, policyProgrammingLatency)-before, "web is programmed")
+		require.NoError(t, fx.r.programIdentifier(context.TODO(), api))
+		assert.Equal(t, uint64(2), histSampleCount(t, policyProgrammingLatency)-before, "api is programmed")
+	})
+
+	t.Run("cluster network policy", func(t *testing.T) {
+		fx := newCPEFixture(t)
+		fx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1", pods: pods, ingress: []ruleRef{deny("192.168.90.1/32")}})
+		cpe := fx.store["cnp-1-aaaaa"]
+		cpe.Annotations = triggerAnnotations(time.Now().Format(time.RFC3339Nano))
+		fx.store["cnp-1-aaaaa"] = cpe
+		before := histSampleCount(t, clusterPolicyProgrammingLatency)
+
+		require.NoError(t, fx.r.reconcile(context.TODO(), cpeRequest("cnp-1-aaaaa", "cnp-1")))
+		require.NoError(t, fx.r.programIdentifier(context.TODO(), web))
+		assert.Equal(t, uint64(1), histSampleCount(t, clusterPolicyProgrammingLatency)-before, "web is programmed")
+		require.NoError(t, fx.r.programIdentifier(context.TODO(), api))
+		assert.Equal(t, uint64(2), histSampleCount(t, clusterPolicyProgrammingLatency)-before, "api is programmed")
+	})
+}
+
+// Changes coalesced into one pass take one sample, measured from the oldest of them.
+func TestReconcile_ChangesWaitingOnOneIdentifierTakeOneSampleFromTheOldest(t *testing.T) {
+	web := identifierOf("web-aaa")
+	fx := newPEFixture(t)
+	fx.r.trackerStartTime = time.Now().Add(-time.Hour)
+	fx.setSlices(
+		sliceSpec{name: "np-1-aaaaa", parent: "np-1", pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("192.168.90.1/32")}},
+		sliceSpec{name: "np-2-aaaaa", parent: "np-2", pods: []podRef{localPod("web-aaa", "10.1.1.1")}, ingress: []ruleRef{allow("192.168.90.2/32")}})
+	for name, age := range map[string]time.Duration{"np-1-aaaaa": 20 * time.Second, "np-2-aaaaa": 10 * time.Second} {
+		pe := fx.store[name]
+		pe.Annotations = triggerAnnotations(time.Now().Add(-age).Format(time.RFC3339Nano))
+		fx.store[name] = pe
+	}
+	count, sum := histSampleCount(t, policyProgrammingLatency), histSampleSum(t, policyProgrammingLatency)
+
+	require.NoError(t, fx.r.reconcile(context.TODO(), fx.request("np-1-aaaaa", "np-1")))
+	require.NoError(t, fx.r.reconcile(context.TODO(), fx.request("np-2-aaaaa", "np-2")))
+	require.NoError(t, fx.r.programIdentifier(context.TODO(), web))
+	assert.Equal(t, uint64(1), histSampleCount(t, policyProgrammingLatency)-count, "one pass, one sample")
+	assert.GreaterOrEqual(t, histSampleSum(t, policyProgrammingLatency)-sum, 20.0, "measured from the older change")
 }

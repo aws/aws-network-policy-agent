@@ -152,13 +152,13 @@ func TestPolicySlices_LatencyObservedAfterFailedCleanup(t *testing.T) {
 
 	before := histSampleCount(t, policyProgrammingLatency)
 	require.Error(t, fx.reconcile("np-1-aaaaa"))
-	assert.Equal(t, uint64(0), histSampleCount(t, policyProgrammingLatency)-before,
-		"a failed pass must not record a sample")
+	assert.Equal(t, uint64(1), histSampleCount(t, policyProgrammingLatency)-before,
+		"resident is programmed and records its sample; the failed pass for stuck records none")
 
 	fx.bpf.UpdateEbpfMapsErrFor = nil
 	require.NoError(t, fx.reconcile("np-1-aaaaa"))
-	assert.Equal(t, uint64(1), histSampleCount(t, policyProgrammingLatency)-before,
-		"the retry that succeeds must record the change it finally applied")
+	assert.Equal(t, uint64(2), histSampleCount(t, policyProgrammingLatency)-before,
+		"the retry that programs stuck records the change it finally applied")
 }
 
 // TestPolicySlices_TeardownLatencyOnlyForRealTeardowns covers the guard on
@@ -175,7 +175,7 @@ func TestPolicySlices_TeardownLatencyOnlyForRealTeardowns(t *testing.T) {
 			"an empty delete pass is not a teardown measurement")
 	})
 
-	t.Run("a delete records one sample once programming applies it, retries included", func(t *testing.T) {
+	t.Run("a delete that queues work records one sample from stage 1, whatever stage 2 does", func(t *testing.T) {
 		writeFailed := errors.New("map write failed")
 		stuck := identifierOf("stuck-aaa")
 		fx := newPEFixture(t)
@@ -187,15 +187,16 @@ func TestPolicySlices_TeardownLatencyOnlyForRealTeardowns(t *testing.T) {
 		fx.bpf.UpdateEbpfMapsErrFor = map[string]error{stuck: writeFailed}
 		fx.deleteSlice("np-2-aaaaa")
 		before := teardownSampleCount(t, "np-2-aaaaa")
-		require.ErrorIs(t, fx.reconcileDeleted("np-2-aaaaa"), writeFailed)
-		assert.Equal(t, uint64(0), teardownSampleCount(t, "np-2-aaaaa")-before,
-			"the teardown is not applied until its identifier is programmed")
+		require.NoError(t, fx.r.reconcile(context.TODO(), fx.request("np-2-aaaaa", "np-2")))
+		assert.Equal(t, uint64(1), teardownSampleCount(t, "np-2-aaaaa")-before,
+			"stage 1 queued the identifier, so the teardown is measured")
 
+		require.ErrorIs(t, fx.r.drainProgramming(context.TODO()), writeFailed)
 		fx.bpf.UpdateEbpfMapsErrFor = nil
 		require.NoError(t, fx.r.drainProgramming(context.TODO()))
-		assert.Equal(t, uint64(1), teardownSampleCount(t, "np-2-aaaaa")-before,
-			"the retry that applies the teardown records it")
 		fx.assertRulesCleared(stuck)
+		assert.Equal(t, uint64(1), teardownSampleCount(t, "np-2-aaaaa")-before,
+			"stage 2 and its retries add no sample")
 
 		require.NoError(t, fx.reconcileDeleted("np-2-aaaaa"))
 		assert.Equal(t, uint64(1), teardownSampleCount(t, "np-2-aaaaa")-before,
@@ -203,28 +204,27 @@ func TestPolicySlices_TeardownLatencyOnlyForRealTeardowns(t *testing.T) {
 	})
 }
 
-// TestPolicySlices_SetupLatencyEndsWhenEveryIdentifierIsProgrammed covers what
-// policySetupLatency measures: from the reconcile of a PolicyEndpoint until every pod
-// identifier it queued on this node is programmed.
-func TestPolicySlices_SetupLatencyEndsWhenEveryIdentifierIsProgrammed(t *testing.T) {
+// policySetupLatency is the time a PolicyEndpoint's stage-1 reconcile takes: one sample per
+// reconcile that queued work on this node, taken when stage 1 returns, whatever stage 2 then does.
+func TestPolicySlices_SetupLatencyIsTheStageOneReconcile(t *testing.T) {
 	writeFailed := errors.New("map write failed")
-	web, api := identifierOf("web-aaa"), identifierOf("api-aaa")
+	api := identifierOf("api-aaa")
 	fx := newPEFixture(t)
 	fx.setSlices(sliceSpec{name: "np-3-aaaaa", parent: "np-3",
 		pods:    []podRef{localPod("web-aaa", "10.1.1.2"), localPod("api-aaa", "10.1.1.3")},
 		ingress: []ruleRef{allow("192.168.90.1/32")}})
 
-	fx.bpf.UpdateEbpfMapsErrFor = map[string]error{api: writeFailed}
 	before := setupSampleCount(t, "np-3-aaaaa")
-	require.ErrorIs(t, fx.reconcile("np-3-aaaaa"), writeFailed)
-	assert.Equal(t, []string{"192.168.90.1/32"}, fx.ingressCIDRs(web), "web is programmed")
-	assert.Equal(t, uint64(0), setupSampleCount(t, "np-3-aaaaa")-before,
-		"api is not programmed yet, so the PolicyEndpoint is not applied")
+	require.NoError(t, fx.r.reconcile(context.TODO(), fx.request("np-3-aaaaa", "np-3")))
+	assert.Equal(t, uint64(1), setupSampleCount(t, "np-3-aaaaa")-before,
+		"stage 1 queued work on this node, so it is measured")
 
+	fx.bpf.UpdateEbpfMapsErrFor = map[string]error{api: writeFailed}
+	require.ErrorIs(t, fx.r.drainProgramming(context.TODO()), writeFailed)
 	fx.bpf.UpdateEbpfMapsErrFor = nil
 	require.NoError(t, fx.r.drainProgramming(context.TODO()))
 	assert.Equal(t, uint64(1), setupSampleCount(t, "np-3-aaaaa")-before,
-		"the retry that programs the last identifier records the sample")
+		"stage 2 and its retries add no sample")
 }
 
 func teardownSampleCount(t *testing.T, peName string) uint64 {

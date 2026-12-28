@@ -1441,13 +1441,13 @@ func TestClusterPolicySlices_LatencyObservedAfterFailedCleanup(t *testing.T) {
 
 	before := histSampleCount(t, clusterPolicyProgrammingLatency)
 	require.Error(t, fx.reconcile("cnp-1-aaaaa"))
-	assert.Equal(t, uint64(0), histSampleCount(t, clusterPolicyProgrammingLatency)-before,
-		"a failed pass must not record a sample")
+	assert.Equal(t, uint64(1), histSampleCount(t, clusterPolicyProgrammingLatency)-before,
+		"resident is programmed and records its sample; the failed pass for stuck records none")
 
 	fx.bpf.UpdateClusterPolicyEbpfMapsErrFor = nil
 	require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
-	assert.Equal(t, uint64(1), histSampleCount(t, clusterPolicyProgrammingLatency)-before,
-		"the retry that succeeds must record the change it finally applied")
+	assert.Equal(t, uint64(2), histSampleCount(t, clusterPolicyProgrammingLatency)-before,
+		"the retry that programs stuck records the change it finally applied")
 }
 
 // Map reclamation, the cluster-scoped mirror of TestPolicySlices_MapReclamation.

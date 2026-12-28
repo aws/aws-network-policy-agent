@@ -38,10 +38,6 @@ const (
 	programmingRetryBaseDelay = 5 * time.Millisecond
 	programmingRetryMaxDelay  = 30 * time.Second
 
-	// A stage-1 reconcile tracks up to two changes per identifier it queues: its E2E change and
-	// its setup or teardown.
-	maxPendingChangesPerIdentifier = 128
-
 	// programmingWorkerCount is the number of stage-2 workers per controller; it isn't
 	// configurable. More would be safe, but with a backlog one worker reaches an identifier later,
 	// so its pass more often reads both of a rollout's updates. That narrows the rollout interval
@@ -190,96 +186,91 @@ func changeTriggerTime(annotations map[string]string, startedAt time.Time, req E
 	return triggerTime, true
 }
 
-// programmingLatencyTracker takes one latency sample per change, once every identifier the
-// change queued on this node has been programmed, retries included: an E2E sample from a
-// policy change's trigger time, or a setup or teardown sample from a PolicyEndpoint's
-// reconcile. A change that queued nothing, or whose identifiers all turned out to have nothing
-// on this node, produces no sample.
+// programmingLatencyTracker records the E2E sample: each pass that programs an identifier records
+// the time since the oldest policy change waiting on it, so changes coalesced into one pass take
+// one sample. It holds two timestamps per identifier with a change waiting or a pass running.
 type programmingLatencyTracker struct {
 	histogram prometheus.Observer
 	now       func() time.Time
 
 	mu      sync.Mutex
-	pending map[string][]*pendingChange
+	waiting map[string]*waitingChanges
 }
 
-type pendingChange struct {
-	since time.Time
-	// observe records the time from since until the change landed
-	observe func(time.Duration)
-	// identifiers not yet programmed
-	remaining int
-	// whether some identifier's pass wrote maps
-	wrote bool
+// waitingChanges holds the trigger time of the oldest change waiting on an identifier. A change
+// tracked while a pass runs waits in next for the following pass, since the running pass may have
+// read the state from before it.
+type waitingChanges struct {
+	oldest  time.Time
+	next    time.Time
+	passing bool
 }
 
 func newProgrammingLatencyTracker(histogram prometheus.Observer) *programmingLatencyTracker {
-	return &programmingLatencyTracker{histogram: histogram, now: time.Now, pending: map[string][]*pendingChange{}}
+	return &programmingLatencyTracker{histogram: histogram, now: time.Now, waiting: map[string]*waitingChanges{}}
 }
 
-// track registers a policy change that queued podIdentifiers, for an E2E sample from
-// triggeredAt. It must run before they are queued, so a pass cannot land them before the
-// change is waiting on it.
+// track records a policy change triggered at triggeredAt that queued podIdentifiers. It must run
+// before they are queued, so a pass cannot run before the change is waiting on it.
 func (t *programmingLatencyTracker) track(triggeredAt time.Time, podIdentifiers []string) {
-	t.trackFunc(triggeredAt, podIdentifiers, t.observeE2E)
-}
-
-// trackFunc registers a change that queued podIdentifiers, passing observe the time from since
-// until the change has landed. Like track, it must run before they are queued.
-func (t *programmingLatencyTracker) trackFunc(since time.Time, podIdentifiers []string, observe func(time.Duration)) {
-	podIdentifiers = lo.Uniq(podIdentifiers)
-	if len(podIdentifiers) == 0 {
-		return
-	}
-	change := &pendingChange{since: since, observe: observe, remaining: len(podIdentifiers)}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, podIdentifier := range podIdentifiers {
-		pending := append(t.pending[podIdentifier], change)
-		// An identifier whose pods never attach never lands its changes; bound what it holds.
-		// Dropping the oldest loses only its sample: no other identifier can land it alone.
-		if len(pending) > maxPendingChangesPerIdentifier {
-			pending = slices.Delete(pending, 0, len(pending)-maxPendingChangesPerIdentifier)
+		w := t.waiting[podIdentifier]
+		if w == nil {
+			w = &waitingChanges{}
+			t.waiting[podIdentifier] = w
 		}
-		t.pending[podIdentifier] = pending
+		if w.passing {
+			w.next = earliest(w.next, triggeredAt)
+		} else {
+			w.oldest = earliest(w.oldest, triggeredAt)
+		}
 	}
 }
 
-// begin returns the changes a pass for podIdentifier starting now will land if it succeeds.
-// Changes tracked after this point wait for the next pass, which their queueing guarantees.
-func (t *programmingLatencyTracker) begin(podIdentifier string) []*pendingChange {
+// begin marks a pass for podIdentifier as running.
+func (t *programmingLatencyTracker) begin(podIdentifier string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return slices.Clone(t.pending[podIdentifier])
-}
-
-// finish records that a successful pass for podIdentifier landed the changes begin returned. A
-// change the bound dropped while the pass ran is left out: it takes no sample.
-func (t *programmingLatencyTracker) finish(podIdentifier string, landed []*pendingChange, wrote bool) {
-	if len(landed) == 0 {
+	if w := t.waiting[podIdentifier]; w != nil {
+		w.passing = true
 		return
 	}
+	t.waiting[podIdentifier] = &waitingChanges{passing: true}
+}
+
+// finish ends the pass begin marked. A pass that landed the changes waiting before it began
+// records a sample if it wrote maps. One that did not land them, because it failed or skipped
+// every attach, leaves them for the next pass.
+func (t *programmingLatencyTracker) finish(podIdentifier string, landed, wrote bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	landed = slices.DeleteFunc(slices.Clone(landed), func(c *pendingChange) bool {
-		return !slices.Contains(t.pending[podIdentifier], c)
-	})
-	remaining := slices.DeleteFunc(t.pending[podIdentifier], func(c *pendingChange) bool {
-		return slices.Contains(landed, c)
-	})
-	if len(remaining) == 0 {
-		delete(t.pending, podIdentifier)
-	} else {
-		t.pending[podIdentifier] = remaining
+	w := t.waiting[podIdentifier]
+	if w == nil {
+		return
 	}
-	for _, change := range landed {
-		change.wrote = change.wrote || wrote
-		change.remaining--
-		if change.remaining > 0 || !change.wrote {
-			continue
+	w.passing = false
+	if landed {
+		if wrote && !w.oldest.IsZero() {
+			t.observeE2E(t.now().Sub(w.oldest))
 		}
-		change.observe(t.now().Sub(change.since))
+		w.oldest = w.next
+	} else {
+		w.oldest = earliest(w.oldest, w.next)
 	}
+	w.next = time.Time{}
+	if w.oldest.IsZero() {
+		delete(t.waiting, podIdentifier)
+	}
+}
+
+// earliest returns the earlier of a and b, where the zero time means none.
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
 }
 
 func (t *programmingLatencyTracker) observeE2E(latency time.Duration) {

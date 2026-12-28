@@ -65,14 +65,14 @@ var (
 	policySetupLatency = prometheus.NewSummaryVec(
 		prometheus.SummaryOpts{
 			Name: "awsnodeagent_policy_setup_latency_ms",
-			Help: "policy configuration setup call latency in ms",
+			Help: "Duration in ms of a PolicyEndpoint's stage-1 reconcile that queued work on this node",
 		},
 		[]string{"name", "namespace"},
 	)
 	policyTearDownLatency = prometheus.NewSummaryVec(
 		prometheus.SummaryOpts{
 			Name: "awsnodeagent_policy_teardown_latency_ms",
-			Help: "policy configuration teardown call latency in ms",
+			Help: "Duration in ms of a deleted PolicyEndpoint's stage-1 reconcile that queued work on this node",
 		},
 		[]string{"name", "namespace"},
 	)
@@ -208,18 +208,17 @@ func (r *PolicyEndpointsReconciler) reconcile(ctx context.Context, req EndpointR
 			r.programmingLatency.track(triggeredAt, queued)
 		}
 	}
-	// The PolicyEndpoint is set up or torn down on this node once every identifier it queued is
-	// programmed. Only a reconcile that queued work on this node is a measurement. Observing
-	// unconditionally would add a label series per PE name per node -- every node reconciles
-	// every PE, GenerateName means the names are never reused, and nothing ever removes a series.
-	latency := policySetupLatency
-	if !live {
-		latency = policyTearDownLatency
-	}
-	r.programmingLatency.trackFunc(start, queued, func(elapsed time.Duration) {
-		latency.WithLabelValues(req.Endpoint.Name, req.Endpoint.Namespace).Observe(milliseconds(elapsed))
-	})
 	queueIdentifiers(r.programQueue, queued)
+	// Only a reconcile that queued work on this node is a measurement. Observing unconditionally
+	// would add a label series per PE name per node -- every node reconciles every PE,
+	// GenerateName means the names are never reused, and nothing ever removes a series.
+	if len(queued) > 0 {
+		latency := policySetupLatency
+		if !live {
+			latency = policyTearDownLatency
+		}
+		latency.WithLabelValues(req.Endpoint.Name, req.Endpoint.Namespace).Observe(milliseconds(time.Since(start)))
+	}
 	log().Debugf("Reconciled NetworkPolicy %s/%s for %s: queued %d identifier(s)",
 		req.Endpoint.Namespace, req.Parent, req.Endpoint.Name, len(queued))
 	return nil
@@ -323,18 +322,15 @@ func commitPolicySelection(policyToPodIdentifiers, policyToLocalPods *sync.Map, 
 // on this node first. Any failure, including an attach failure after the maps were written, is
 // returned so the identifier is retried.
 func (r *PolicyEndpointsReconciler) programIdentifier(ctx context.Context, podIdentifier string) error {
-	changes := r.programmingLatency.begin(podIdentifier)
+	r.programmingLatency.begin(podIdentifier)
 	pass, err := r.programIdentifierMaps(ctx, podIdentifier)
+	// A pass that skipped every attach programmed nothing and is not retried; the pass that
+	// programs the pods records the latency.
+	r.programmingLatency.finish(podIdentifier, err == nil && (pass.wrote || pass.skipped == 0), pass.wrote)
 	if err != nil {
 		log().Errorf("Programming network policies for podIdentifier %s failed, will retry: %v", podIdentifier, err)
 		return err
 	}
-	// Pods that cannot attach yet are not retried, since retrying cannot help, but they are
-	// local and a later pass can still program them; that pass reports the latency.
-	if !pass.wrote && pass.skipped > 0 {
-		return nil
-	}
-	r.programmingLatency.finish(podIdentifier, changes, pass.wrote)
 	return nil
 }
 

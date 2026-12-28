@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"testing"
+	"time"
 
 	"github.com/aws/aws-network-policy-agent/pkg/ebpf"
 	"github.com/stretchr/testify/assert"
@@ -246,11 +247,14 @@ func TestPolicySlices_DeselectedIdentifierWithSkippedAttachRetiresItsMeasurement
 		{Name: "skip-aaa", Namespace: fixtureNamespace}: ebpf.ErrProbeAttachSkipped,
 	}
 	fx.setSlices(sliceSpec{name: "np-9-aaaaa", parent: "np-9", pods: []podRef{localPod("skip-aaa", "10.1.1.20")}, ingress: []ruleRef{allow(np1aCIDR)}})
+	pe := fx.store["np-9-aaaaa"]
+	pe.Annotations = triggerAnnotations(time.Now().Format(time.RFC3339Nano))
+	fx.store["np-9-aaaaa"] = pe
 	require.NoError(t, fx.reconcile("np-9-aaaaa"))
 	require.False(t, fx.bpf.HasBPFContext(skipped))
-	require.NotEmpty(t, fx.r.programmingLatency.pending[skipped], "the skipped pass leaves its measurement pending")
+	require.Contains(t, fx.r.programmingLatency.waiting, skipped, "the skipped pass leaves its measurement waiting")
 
 	fx.setSlices(sliceSpec{name: "np-9-aaaaa", parent: "np-9", pods: []podRef{remotePod("skip-bbb", "10.1.2.20")}, ingress: []ruleRef{allow(np1aCIDR)}})
 	require.NoError(t, fx.reconcile("np-9-aaaaa"))
-	assert.Empty(t, fx.r.programmingLatency.pending[skipped])
+	assert.NotContains(t, fx.r.programmingLatency.waiting, skipped)
 }
