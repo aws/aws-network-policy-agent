@@ -2,7 +2,7 @@ package fwruleprocessor
 
 import (
 	"fmt"
-	"net"
+	"net/netip"
 	"testing"
 
 	"github.com/aws/aws-network-policy-agent/api/v1alpha1"
@@ -19,20 +19,15 @@ func disjointExcepts(n int) []v1alpha1.NetworkAddress {
 	return out
 }
 
-func exceptContributionFixture(n int) (*cidrTrie, map[string][]cidrContribution, []v1alpha1.NetworkAddress) {
-	excepts := disjointExcepts(n)
-	rule := rule(80, stringsOf(excepts)...)
-	trie := newCIDRTrie()
-	trie.insert("10.0.0.0/8")
-	return trie, map[string][]cidrContribution{"10.0.0.0/8": {newCIDRContribution(rule)}}, excepts
-}
-
-func stringsOf(in []v1alpha1.NetworkAddress) []string {
-	out := make([]string, len(in))
-	for i, s := range in {
-		out[i] = string(s)
+func exceptContributionFixture(n int) (*cidrTrie, map[netip.Prefix][]cidrContribution, []netip.Prefix) {
+	excepts := make([]netip.Prefix, 0, n)
+	for _, cidr := range disjointExcepts(n) {
+		excepts = append(excepts, netip.MustParsePrefix(string(cidr)))
 	}
-	return out
+	trie := newCIDRTrie()
+	parent := netip.MustParsePrefix("10.0.0.0/8")
+	trie.insert(parent)
+	return trie, map[netip.Prefix][]cidrContribution{parent: {newCIDRContribution(rule(80).L4Info, excepts)}}, excepts
 }
 
 // The lookup must not parse CIDRs. Parsing a CIDR allocates, so with 4096
@@ -40,17 +35,17 @@ func stringsOf(in []v1alpha1.NetworkAddress) []string {
 func TestCheckAndDeriveL4Info_DoesNotParseExceptsPerLookup(t *testing.T) {
 	trie, contributions, excepts := exceptContributionFixture(4096)
 
+	contribution := contributions[netip.MustParsePrefix("10.0.0.0/8")][0]
 	for _, except := range excepts {
-		_, ipNet, _ := net.ParseCIDR(string(except))
-		assert.True(t, contributions["10.0.0.0/8"][0].inExcept(ipNet), "except %s missing from the contribution's trie", except)
+		assert.True(t, contribution.Excepts.coversCIDR(except), "except %s missing from the contribution's trie", except)
 	}
-	assert.Empty(t, checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie(string(excepts[len(excepts)-1]), trie, contributions),
+	assert.Empty(t, checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie(excepts[len(excepts)-1], trie, contributions),
 		"a target inside the rule's except must not inherit its ports")
-	assert.NotEmpty(t, checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie("10.0.0.0/24", trie, contributions),
+	assert.NotEmpty(t, checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie(netip.MustParsePrefix("10.0.0.0/24"), trie, contributions),
 		"a target outside every except must inherit the rule's ports")
 
 	allocs := testing.AllocsPerRun(5, func() {
-		checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie(string(excepts[len(excepts)-1]), trie, contributions)
+		checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie(excepts[len(excepts)-1], trie, contributions)
 	})
 	assert.Less(t, allocs, 50.0, "lookup allocated like it was parsing the excepts (got %v allocs)", allocs)
 }

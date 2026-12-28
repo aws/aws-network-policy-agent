@@ -1,10 +1,25 @@
 package fwruleprocessor
 
 import (
+	"cmp"
 	"net"
+	"slices"
+	"strings"
 
 	"github.com/aws/aws-network-policy-agent/pkg/utils"
 )
+
+// legacyNetwork uses the original parser on the oracle's valid fixtures.
+func (f *FirewallRuleProcessor) legacyNetwork(cidr string) *net.IPNet {
+	if !strings.Contains(cidr, "/") {
+		cidr += f.hostMask
+	}
+	_, network, err := net.ParseCIDR(cidr)
+	if err != nil {
+		panic(err)
+	}
+	return network
+}
 
 // Test-only oracle: the cluster-policy compiler before trie overlap lookup.
 func (f *FirewallRuleProcessor) computeClusterPolicyOriginal(firewallRules []EbpfFirewallRules) (map[string][]byte, error) {
@@ -14,7 +29,7 @@ func (f *FirewallRuleProcessor) computeClusterPolicyOriginal(firewallRules []Ebp
 
 	// Traffic from the local node should always be allowed. Add NodeIP by default to map entries.
 	// This ensures kubelet liveness/readiness probes are never blocked by cluster network policies.
-	_, mapKey, _ := net.ParseCIDR(f.nodeIP + f.hostMask)
+	_, mapKey, _ := net.ParseCIDR(f.nodeIP.String() + f.hostMask)
 	key := utils.ComputeTrieKey(*mapKey, f.enableIPv6)
 	nodeIPL4Rule := []utils.L4Rule{
 		{
@@ -26,13 +41,15 @@ func (f *FirewallRuleProcessor) computeClusterPolicyOriginal(firewallRules []Ebp
 	firewallMap[string(key)] = value
 
 	// Step 1: Sort by CIDR length
-	f.sortByCIDRLength(firewallRules)
+	slices.SortStableFunc(firewallRules, func(a, b EbpfFirewallRules) int {
+		return cmp.Compare(prefixLen(f.legacyNetwork(string(a.IPCidr))), prefixLen(f.legacyNetwork(string(b.IPCidr))))
+	})
 
 	// Step 2-3: Process each CIDR and handle overlaps
 	for _, rule := range firewallRules {
 
-		cidr := f.normalizeCIDR(string(rule.IPCidr))
-		if f.shouldSkipRule(cidr) {
+		cidr := f.legacyNetwork(string(rule.IPCidr)).String()
+		if utils.IsNodeIP(f.nodeIP.String(), cidr) || strings.Contains(cidr, ":") != f.enableIPv6 {
 			continue
 		}
 

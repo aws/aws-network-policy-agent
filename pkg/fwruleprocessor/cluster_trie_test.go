@@ -2,10 +2,13 @@ package fwruleprocessor
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"math/rand"
 	"net"
+	"net/netip"
 	"reflect"
+	"slices"
 	"sort"
 	"testing"
 
@@ -79,16 +82,20 @@ func TestClusterTrieOverlapDifferential(t *testing.T) {
 		rules = append(rules, n.String())
 	}
 	for i := range rules {
-		rules[i] = f.normalizeCIDR(rules[i])
+		rules[i] = f.legacyNetwork(rules[i]).String()
 	}
-	sort.SliceStable(rules, func(i, j int) bool { return f.getPrefixLength(rules[i]) < f.getPrefixLength(rules[j]) })
+	slices.SortStableFunc(rules, func(a, b string) int {
+		return cmp.Compare(prefixLen(f.legacyNetwork(a)), prefixLen(f.legacyNetwork(b)))
+	})
 	for _, c := range rules {
-		got, want := f.findMostSpecificOverlap(c, trie), f.findMostSpecificOverlapOriginal(c, prior)
-		if got != want {
+		prefix := netip.MustParsePrefix(c)
+		got := findMostSpecificOverlap(prefix, trie)
+		want := f.findMostSpecificOverlapOriginal(c, prior)
+		if got.IsValid() != (want != "") || (got.IsValid() && got.String() != want) {
 			t.Fatalf("%s: %q != %q", c, got, want)
 		}
 		prior = append(prior, c)
-		trie.insert(c)
+		trie.insert(prefix)
 	}
 }
 
