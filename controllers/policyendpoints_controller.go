@@ -189,8 +189,9 @@ func (r *PolicyEndpointsReconciler) reconcile(ctx context.Context, req EndpointR
 // seedPodIdentifierIndex fills podIdentifierToPolicyEndpointMap and networkPolicyToPodIdentifierMap
 // from every PolicyEndpoint in the cache, once, before the first reconcile writes anything. After a
 // restart both maps are empty, and PolicyEndpoints are reconciled one at a time, so without this a
-// pod's first write would carry only the rules of the policies reconciled so far. It writes no
-// eBPF state. An error leaves the index unseeded so the request is retried. A CNI ADD that
+// pod's first write would carry only the rules of the policies reconciled so far. It also records
+// each policy's local pods in policyEndpointSelectorMap, so a policy deleted or changed before its own
+// first reconcile still has those pods cleaned up. It writes no eBPF state. An error leaves the index unseeded so the request is retried. A CNI ADD that
 // arrives while it runs waits for it through WaitForIndexSeed.
 func (r *PolicyEndpointsReconciler) seedPodIdentifierIndex(ctx context.Context) error {
 	r.indexSeedMutex.Lock()
@@ -224,13 +225,14 @@ func (r *PolicyEndpointsReconciler) seedPodIdentifierIndex(ctx context.Context) 
 			names = append(names, pe.Name)
 		}
 		selected := map[string]bool{}
+		var localPods []npatypes.Pod
 		for _, pe := range pes {
-			_, _, clusterWide := r.deriveTargetPods(ctx, pe, key.parent, names)
+			pods, _, clusterWide := r.deriveTargetPods(ctx, pe, key.parent, names)
+			localPods = append(localPods, pods...)
 			maps.Copy(selected, clusterWide)
 		}
 		if len(selected) > 0 {
-			r.networkPolicyToPodIdentifierMap.Store(utils.GetNetworkPolicyIdentifier(key.parent, key.namespace),
-				slices.Collect(maps.Keys(selected)))
+			r.commitPolicyEndpointState(key.parent, key.namespace, localPods, selected, names)
 		}
 	}
 	r.indexSeeded.Store(true)
