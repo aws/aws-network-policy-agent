@@ -109,8 +109,8 @@ func prometheusRegister() {
 	}
 }
 
-// NewPolicyEndpointsReconciler constructs new PolicyEndpointReconciler
-func NewPolicyEndpointsReconciler(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient) *PolicyEndpointsReconciler {
+// newPolicyEndpointsReconciler constructs a PolicyEndpointsReconciler; NewReconcilers links it to its peer.
+func newPolicyEndpointsReconciler(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient) *PolicyEndpointsReconciler {
 	r := &PolicyEndpointsReconciler{
 		k8sClient:          k8sClient,
 		nodeIP:             nodeIP,
@@ -159,8 +159,7 @@ type PolicyEndpointsReconciler struct {
 
 	// Pod identifiers whose eBPF maps need programming
 	programQueue priorityqueue.PriorityQueue[string]
-	// queuePeer queues an identifier on the ClusterPolicyEndpoint programmer (LinkProgrammers).
-	// Nil when this reconciler runs alone.
+	// queuePeer queues an identifier on the ClusterPolicyEndpoint programmer (NewReconcilers)
 	queuePeer func(podIdentifier string)
 
 	//BPF Client instance
@@ -352,7 +351,7 @@ func (r *PolicyEndpointsReconciler) programIdentifierMaps(ctx context.Context, p
 		localPodsOf(&r.networkPolicyToLocalPodsMap, podIdentifier, parents))
 	// Programs this attach created have empty maps for both policy types. Queue the other
 	// programmer before writing, so that it writes its policies even if this pass then fails.
-	if attached.createdContext && r.queuePeer != nil {
+	if attached.createdContext {
 		r.queuePeer(podIdentifier)
 	}
 

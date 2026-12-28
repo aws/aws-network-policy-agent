@@ -32,11 +32,9 @@ func newPipeline(t *testing.T, bpf ebpf.BpfClient) (*PolicyEndpointsReconciler, 
 		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
 	})
 	require.NoError(t, err)
-	pe := NewPolicyEndpointsReconciler(mgr.GetClient(), fixtureNodeIP, bpf)
-	cpe := NewClusterPolicyEndpointsReconciler(mgr.GetClient(), fixtureNodeIP, bpf)
+	pe, cpe := NewReconcilers(mgr.GetClient(), fixtureNodeIP, bpf)
 	require.NoError(t, pe.SetupWithManager(context.Background(), mgr))
 	require.NoError(t, cpe.SetupWithManager(context.Background(), mgr))
-	LinkProgrammers(pe, cpe)
 	start := func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})

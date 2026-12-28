@@ -37,11 +37,9 @@ func raceSetup(t *testing.T, bpf *ebpf.MockBpfClient, objs ...client.Object) (cl
 	scheme := runtime.NewScheme()
 	require.NoError(t, policyk8sawsv1.AddToScheme(scheme))
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
-	pe := controllers.NewPolicyEndpointsReconciler(c, raceNodeIP, bpf)
-	cpe := controllers.NewClusterPolicyEndpointsReconciler(c, raceNodeIP, bpf)
+	pe, cpe := controllers.NewReconcilers(c, raceNodeIP, bpf)
 	t.Cleanup(pe.ShutDownProgramming)
 	t.Cleanup(cpe.ShutDownProgramming)
-	controllers.LinkProgrammers(pe, cpe)
 	srv := nprpc.NewNPBackendServer(pe, cpe)
 	cniAdd := func() error {
 		_, err := srv.EnforceNpToPod(context.Background(), &cnirpc.EnforceNpRequest{

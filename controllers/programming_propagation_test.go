@@ -542,7 +542,8 @@ func linkedFixtures(t *testing.T) (*peFixture, *cpeFixture) {
 	cfx.bpf = pfx.bpf
 	cfx.r.ebpfClient = pfx.bpf
 	pfx.bpf.ReportFirstAttach = true
-	LinkProgrammers(pfx.r, cfx.r)
+	pfx.r.queuePeer = cfx.r.programQueue.Add
+	cfx.r.queuePeer = pfx.r.programQueue.Add
 	return pfx, cfx
 }
 
@@ -855,4 +856,16 @@ func TestReconcile_RefsAreRecordedBeforeTheProgramsCheck(t *testing.T) {
 		require.True(t, fx.bpf.HasBPFContext(db), "cnp-2's pass created db's programs during cnp-1's reconcile")
 		assert.ElementsMatch(t, []string{"Deny 192.168.90.1/32", "Deny 192.168.90.2/32"}, fx.clusterPolicyRules(db))
 	})
+}
+
+// The reconcilers are built together, so each programmer can always queue the other's.
+func TestNewReconcilers_LinksTheProgrammers(t *testing.T) {
+	pe, cpe := NewReconcilers(nil, fixtureNodeIP, &ebpf.MockBpfClient{})
+	t.Cleanup(pe.programQueue.ShutDown)
+	t.Cleanup(cpe.programQueue.ShutDown)
+
+	pe.queuePeer("web@ns")
+	cpe.queuePeer("db@ns")
+	assert.Equal(t, 1, cpe.programQueue.Len(), "the network-policy side queues on the cluster-policy programmer")
+	assert.Equal(t, 1, pe.programQueue.Len(), "the cluster-policy side queues on the network-policy programmer")
 }

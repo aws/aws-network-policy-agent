@@ -26,22 +26,37 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// newTestPolicyEndpointsReconciler is NewPolicyEndpointsReconciler for a test that owns the
-// reconciler: its programming queue, whose goroutines start at construction, is shut down when
-// the test ends. A reconciler whose queue a manager or the test's own workers shut down must use
-// NewPolicyEndpointsReconciler, as a second ShutDown panics.
+// newTestPolicyEndpointsReconciler is the network-policy half of NewReconcilers for a test that
+// owns the reconcilers: both programming queues, whose goroutines start at construction, are shut
+// down when the test ends. A test whose manager or own workers shut a queue down uses
+// newPEReconciler, as a second ShutDown panics.
 func newTestPolicyEndpointsReconciler(tb testing.TB, k8sClient client.Client, nodeIP string,
 	ebpfClient ebpf.BpfClient) *PolicyEndpointsReconciler {
-	r := NewPolicyEndpointsReconciler(k8sClient, nodeIP, ebpfClient)
+	r, peer := NewReconcilers(k8sClient, nodeIP, ebpfClient)
 	tb.Cleanup(r.programQueue.ShutDown)
+	tb.Cleanup(peer.programQueue.ShutDown)
 	return r
 }
 
 // newTestClusterPolicyEndpointsReconciler is newTestPolicyEndpointsReconciler for cluster policies.
 func newTestClusterPolicyEndpointsReconciler(tb testing.TB, k8sClient client.Client, nodeIP string,
 	ebpfClient ebpf.BpfClient) *ClusterPolicyEndpointsReconciler {
-	r := NewClusterPolicyEndpointsReconciler(k8sClient, nodeIP, ebpfClient)
+	peer, r := NewReconcilers(k8sClient, nodeIP, ebpfClient)
+	tb.Cleanup(peer.programQueue.ShutDown)
 	tb.Cleanup(r.programQueue.ShutDown)
+	return r
+}
+
+// newPEReconciler is one half of NewReconcilers, for a test whose manager or own workers shut its
+// programming queue down.
+func newPEReconciler(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient) *PolicyEndpointsReconciler {
+	r, _ := NewReconcilers(k8sClient, nodeIP, ebpfClient)
+	return r
+}
+
+// newCPEReconciler is newPEReconciler for cluster policies.
+func newCPEReconciler(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient) *ClusterPolicyEndpointsReconciler {
+	_, r := NewReconcilers(k8sClient, nodeIP, ebpfClient)
 	return r
 }
 

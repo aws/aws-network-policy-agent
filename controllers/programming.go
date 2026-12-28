@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -50,13 +51,18 @@ const (
 	stageOneWorkerCount = 1
 )
 
-// LinkProgrammers lets each controller's programming pass queue an identifier on the other's
-// programmer when its attach creates the identifier's programs. The rule maps of both policy
-// types are new then, and the other controller may have nothing queued for the identifier: one
-// whose policies select it only on other nodes does not queue it.
-func LinkProgrammers(pe *PolicyEndpointsReconciler, cpe *ClusterPolicyEndpointsReconciler) {
+// NewReconcilers builds the two policy reconcilers together, so that each one's programming pass
+// can queue an identifier on the other's programmer when its attach creates the identifier's
+// programs. The rule maps of both policy types are new then, and the other controller may have
+// nothing queued for the identifier: one whose policies select it only on other nodes does not
+// queue it.
+func NewReconcilers(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient) (
+	*PolicyEndpointsReconciler, *ClusterPolicyEndpointsReconciler) {
+	pe := newPolicyEndpointsReconciler(k8sClient, nodeIP, ebpfClient)
+	cpe := newClusterPolicyEndpointsReconciler(k8sClient, nodeIP, ebpfClient)
 	pe.queuePeer = cpe.programQueue.Add
 	cpe.queuePeer = pe.programQueue.Add
+	return pe, cpe
 }
 
 // QueueProgramming queues podIdentifier for a programming pass.

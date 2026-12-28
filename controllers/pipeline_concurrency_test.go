@@ -203,7 +203,7 @@ func runPipelineStress(t *testing.T, seed int64) {
 	scheme := stressScheme(t)
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 	bpf := &ebpf.MockBpfClient{}
-	r := NewPolicyEndpointsReconciler(k8sClient, fixtureNodeIP, bpf)
+	r := newPEReconciler(k8sClient, fixtureNodeIP, bpf)
 	workers := runProgrammingWorkers(ctx, r, stressWorkers)
 	defer workers.stop()
 

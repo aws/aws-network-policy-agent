@@ -65,8 +65,8 @@ func clusterPolicyPrometheusRegister() {
 	}
 }
 
-// NewClusterPolicyEndpointsReconciler constructs new ClusterPolicyEndpointReconciler
-func NewClusterPolicyEndpointsReconciler(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient) *ClusterPolicyEndpointsReconciler {
+// newClusterPolicyEndpointsReconciler constructs a ClusterPolicyEndpointsReconciler; NewReconcilers links it to its peer.
+func newClusterPolicyEndpointsReconciler(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient) *ClusterPolicyEndpointsReconciler {
 	r := &ClusterPolicyEndpointsReconciler{
 		k8sClient:          k8sClient,
 		nodeIP:             nodeIP,
@@ -113,8 +113,7 @@ type ClusterPolicyEndpointsReconciler struct {
 
 	// Pod identifiers whose cluster-policy eBPF maps need programming
 	programQueue priorityqueue.PriorityQueue[string]
-	// queuePeer queues an identifier on the PolicyEndpoint programmer (LinkProgrammers). Nil when
-	// this reconciler runs alone.
+	// queuePeer queues an identifier on the PolicyEndpoint programmer (NewReconcilers)
 	queuePeer func(podIdentifier string)
 
 	ebpfClient ebpf.BpfClient
@@ -251,7 +250,7 @@ func (r *ClusterPolicyEndpointsReconciler) programIdentifierMaps(ctx context.Con
 		localPodsOf(&r.clusterNetworkPolicyToLocalPodsMap, podIdentifier, parents))
 	// Programs this attach created have empty maps for both policy types. Queue the other
 	// programmer before writing, so that it writes its policies even if this pass then fails.
-	if attached.createdContext && r.queuePeer != nil {
+	if attached.createdContext {
 		r.queuePeer(podIdentifier)
 	}
 

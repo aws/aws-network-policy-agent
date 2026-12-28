@@ -62,8 +62,8 @@ func TestRunRPCHandler_StaleSocketCleanup(t *testing.T) {
 
 func TestEnforceNpToPod_AttachesAsConfirmedLive(t *testing.T) {
 	mockBpfClient := &ebpf.MockBpfClient{}
-	reconciler := controllers.NewPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient)
-	clusterReconciler := controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient)
+	reconciler := newPE(nil, "10.0.0.1", mockBpfClient)
+	clusterReconciler := newCPE(nil, "10.0.0.1", mockBpfClient)
 
 	s := &server{
 		policyReconciler:        reconciler,
@@ -87,7 +87,7 @@ func TestEnforceNpToPod_AttachesAsConfirmedLive(t *testing.T) {
 
 func TestEnforceNpToPod_NilClusterPolicyReconciler_ReturnsError(t *testing.T) {
 	mockBpfClient := &ebpf.MockBpfClient{}
-	reconciler := controllers.NewPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient)
+	reconciler := newPE(nil, "10.0.0.1", mockBpfClient)
 
 	s := &server{
 		policyReconciler:        reconciler,
@@ -107,9 +107,9 @@ func TestEnforceNpToPod_NilClusterPolicyReconciler_ReturnsError(t *testing.T) {
 
 func TestEnforceNpToPod_NilClusterPolicyEBPFClient_ReturnsError(t *testing.T) {
 	mockBpfClient := &ebpf.MockBpfClient{}
-	reconciler := controllers.NewPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient)
+	reconciler := newPE(nil, "10.0.0.1", mockBpfClient)
 	// clusterReconciler with nil eBPF client
-	clusterReconciler := controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", nil)
+	clusterReconciler := newCPE(nil, "10.0.0.1", nil)
 
 	s := &server{
 		policyReconciler:        reconciler,
@@ -130,7 +130,7 @@ func TestEnforceNpToPod_NilClusterPolicyEBPFClient_ReturnsError(t *testing.T) {
 func TestEnforceNpToPod_OneReconcilerReady_ReturnsError(t *testing.T) {
 	// Reverse case: clusterPolicyReconciler is ready but policyReconciler is nil
 	mockBpfClient := &ebpf.MockBpfClient{}
-	clusterReconciler := controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient)
+	clusterReconciler := newCPE(nil, "10.0.0.1", mockBpfClient)
 
 	s := &server{
 		policyReconciler:        nil,
@@ -167,8 +167,8 @@ func TestEnforceNpToPod_BothReconcilersNil_ReturnsSuccess(t *testing.T) {
 
 func TestEnforceNpToPod_NoPolicies_UpdatesBothPodStateMaps(t *testing.T) {
 	mockBpfClient := &ebpf.MockBpfClient{}
-	reconciler := controllers.NewPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient)
-	clusterReconciler := controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient)
+	reconciler := newPE(nil, "10.0.0.1", mockBpfClient)
+	clusterReconciler := newCPE(nil, "10.0.0.1", mockBpfClient)
 
 	s := &server{
 		policyReconciler:        reconciler,
@@ -206,8 +206,8 @@ func TestEnforceNpToPod_FailsClosedOnPodStateError(t *testing.T) {
 	mockBpfClient := &ebpf.MockBpfClient{
 		UpdatePodStateEbpfMapsErr: injected,
 	}
-	reconciler := controllers.NewPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient)
-	clusterReconciler := controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient)
+	reconciler := newPE(nil, "10.0.0.1", mockBpfClient)
+	clusterReconciler := newCPE(nil, "10.0.0.1", mockBpfClient)
 
 	s := &server{
 		policyReconciler:        reconciler,
@@ -245,7 +245,7 @@ func reconcilerWithCachedPolicy(t *testing.T, ebpfClient *ebpf.MockBpfClient) *c
 		},
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pe).Build()
-	reconciler := controllers.NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", ebpfClient)
+	reconciler := newPE(k8sClient, "10.0.0.1", ebpfClient)
 	_, err := reconciler.Reconcile(context.Background(), controllers.EndpointRequest{
 		Endpoint: types.NamespacedName{Name: pe.Name, Namespace: pe.Namespace}, Parent: pe.Spec.PolicyRef.Name})
 	require.NoError(t, err)
@@ -272,7 +272,7 @@ func TestEnforceNpToPod_CachedPolicies_ProgramsMapsOnlyForFirstPod(t *testing.T)
 			mockBpfClient.AttachFirstPodInPodIdentifier = tt.firstPod
 			s := &server{
 				policyReconciler:        reconciler,
-				clusterPolicyReconciler: controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient),
+				clusterPolicyReconciler: newCPE(nil, "10.0.0.1", mockBpfClient),
 			}
 
 			resp, err := s.EnforceNpToPod(context.Background(), &rpc.EnforceNpRequest{
@@ -322,7 +322,7 @@ func TestEnforceNpToPod_CachedClusterPolicyOnly_ProgramsClusterPolicyMaps(t *tes
 	}
 	mockBpfClient := &ebpf.MockBpfClient{}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cpe).Build()
-	clusterReconciler := controllers.NewClusterPolicyEndpointsReconciler(k8sClient, "10.0.0.1", mockBpfClient)
+	clusterReconciler := newCPE(k8sClient, "10.0.0.1", mockBpfClient)
 	_, err := clusterReconciler.Reconcile(context.Background(), controllers.EndpointRequest{
 		Endpoint: types.NamespacedName{Name: cpe.Name}, Parent: cpe.Spec.PolicyRef.Name})
 	require.NoError(t, err)
@@ -331,7 +331,7 @@ func TestEnforceNpToPod_CachedClusterPolicyOnly_ProgramsClusterPolicyMaps(t *tes
 	mockBpfClient.Reset()
 	mockBpfClient.AttachFirstPodInPodIdentifier = true
 	s := &server{
-		policyReconciler:        controllers.NewPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient),
+		policyReconciler:        newPE(nil, "10.0.0.1", mockBpfClient),
 		clusterPolicyReconciler: clusterReconciler,
 	}
 	resp, err := s.EnforceNpToPod(context.Background(), &rpc.EnforceNpRequest{
@@ -374,7 +374,7 @@ func reconcilerWithCachedIngressOnlyPolicy(t *testing.T, ebpfClient *ebpf.MockBp
 		},
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pe).Build()
-	reconciler := controllers.NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", ebpfClient)
+	reconciler := newPE(k8sClient, "10.0.0.1", ebpfClient)
 	_, err := reconciler.Reconcile(context.Background(), controllers.EndpointRequest{
 		Endpoint: types.NamespacedName{Name: pe.Name, Namespace: pe.Namespace}, Parent: pe.Spec.PolicyRef.Name})
 	require.NoError(t, err)
@@ -408,7 +408,7 @@ func TestEnforceNpToPod_CachedPolicies_DirectionAwarePodState(t *testing.T) {
 				mockBpfClient.AttachFirstPodInPodIdentifier = true
 				s := &server{
 					policyReconciler:        reconciler,
-					clusterPolicyReconciler: controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient),
+					clusterPolicyReconciler: newCPE(nil, "10.0.0.1", mockBpfClient),
 				}
 				resp, err := s.EnforceNpToPod(context.Background(), &rpc.EnforceNpRequest{
 					K8S_POD_NAME: "nginx-new456", K8S_POD_NAMESPACE: "default",
@@ -445,7 +445,7 @@ func TestEnforceNpToPod_CachedClusterPolicyOnly_StrictMode(t *testing.T) {
 	}
 	mockBpfClient := &ebpf.MockBpfClient{}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cpe).Build()
-	clusterReconciler := controllers.NewClusterPolicyEndpointsReconciler(k8sClient, "10.0.0.1", mockBpfClient)
+	clusterReconciler := newCPE(k8sClient, "10.0.0.1", mockBpfClient)
 	_, err := clusterReconciler.Reconcile(context.Background(), controllers.EndpointRequest{
 		Endpoint: types.NamespacedName{Name: cpe.Name}, Parent: cpe.Spec.PolicyRef.Name})
 	require.NoError(t, err)
@@ -454,7 +454,7 @@ func TestEnforceNpToPod_CachedClusterPolicyOnly_StrictMode(t *testing.T) {
 	mockBpfClient.Reset()
 	mockBpfClient.AttachFirstPodInPodIdentifier = true
 	s := &server{
-		policyReconciler:        controllers.NewPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient),
+		policyReconciler:        newPE(nil, "10.0.0.1", mockBpfClient),
 		clusterPolicyReconciler: clusterReconciler,
 	}
 	resp, err := s.EnforceNpToPod(context.Background(), &rpc.EnforceNpRequest{
@@ -511,7 +511,7 @@ func TestEnforceNpToPod_DeriveFailure_SeedsPoliciesApplied(t *testing.T) {
 					},
 				}).Build()
 			mockBpfClient := &ebpf.MockBpfClient{}
-			reconciler := controllers.NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", mockBpfClient)
+			reconciler := newPE(k8sClient, "10.0.0.1", mockBpfClient)
 			_, err := reconciler.Reconcile(context.Background(), controllers.EndpointRequest{
 				Endpoint: types.NamespacedName{Name: pe.Name, Namespace: pe.Namespace}, Parent: pe.Spec.PolicyRef.Name})
 			require.NoError(t, err)
@@ -522,7 +522,7 @@ func TestEnforceNpToPod_DeriveFailure_SeedsPoliciesApplied(t *testing.T) {
 			mockBpfClient.AttachFirstPodInPodIdentifier = true
 			s := &server{
 				policyReconciler:        reconciler,
-				clusterPolicyReconciler: controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient),
+				clusterPolicyReconciler: newCPE(nil, "10.0.0.1", mockBpfClient),
 			}
 			_, err = s.EnforceNpToPod(context.Background(), &rpc.EnforceNpRequest{
 				K8S_POD_NAME: "nginx-new456", K8S_POD_NAMESPACE: "default",
@@ -567,7 +567,7 @@ func TestEnforceNpToPod_ClusterDeriveFailure_KeepsDerivedNamespaceState(t *testi
 			},
 		}).Build()
 	mockBpfClient := &ebpf.MockBpfClient{}
-	clusterReconciler := controllers.NewClusterPolicyEndpointsReconciler(cpeClient, "10.0.0.1", mockBpfClient)
+	clusterReconciler := newCPE(cpeClient, "10.0.0.1", mockBpfClient)
 	_, err := clusterReconciler.Reconcile(context.Background(), controllers.EndpointRequest{
 		Endpoint: types.NamespacedName{Name: cpe.Name}, Parent: cpe.Spec.PolicyRef.Name})
 	require.NoError(t, err)
@@ -619,7 +619,7 @@ func TestEnforceNpToPod_StrictModeBaselineWhenTheOnlyPolicyEndpointIsBeingDelete
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pe).Build()
 	mockBpfClient := &ebpf.MockBpfClient{NetworkPolicyMode: "strict"}
-	reconciler := controllers.NewPolicyEndpointsReconciler(k8sClient, "10.0.0.1", mockBpfClient)
+	reconciler := newPE(k8sClient, "10.0.0.1", mockBpfClient)
 	_, err := reconciler.Reconcile(context.Background(), controllers.EndpointRequest{
 		Endpoint: types.NamespacedName{Name: pe.Name, Namespace: pe.Namespace}, Parent: pe.Spec.PolicyRef.Name})
 	require.NoError(t, err)
@@ -631,7 +631,7 @@ func TestEnforceNpToPod_StrictModeBaselineWhenTheOnlyPolicyEndpointIsBeingDelete
 	mockBpfClient.AttachFirstPodInPodIdentifier = true
 	s := &server{
 		policyReconciler:        reconciler,
-		clusterPolicyReconciler: controllers.NewClusterPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient),
+		clusterPolicyReconciler: newCPE(nil, "10.0.0.1", mockBpfClient),
 	}
 	resp, err := s.EnforceNpToPod(context.Background(), &rpc.EnforceNpRequest{
 		K8S_POD_NAME:        "nginx-new456",
@@ -666,7 +666,7 @@ func TestEnforceNpToPod_NoClusterRulesWhenTheOnlyClusterPolicyEndpointIsBeingDel
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cpe).Build()
 	mockBpfClient := &ebpf.MockBpfClient{}
-	clusterReconciler := controllers.NewClusterPolicyEndpointsReconciler(k8sClient, "10.0.0.1", mockBpfClient)
+	clusterReconciler := newCPE(k8sClient, "10.0.0.1", mockBpfClient)
 	_, err := clusterReconciler.Reconcile(context.Background(), controllers.EndpointRequest{
 		Endpoint: types.NamespacedName{Name: cpe.Name}, Parent: cpe.Spec.PolicyRef.Name})
 	require.NoError(t, err)
@@ -676,7 +676,7 @@ func TestEnforceNpToPod_NoClusterRulesWhenTheOnlyClusterPolicyEndpointIsBeingDel
 	mockBpfClient.Reset()
 	mockBpfClient.AttachFirstPodInPodIdentifier = true
 	s := &server{
-		policyReconciler:        controllers.NewPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient),
+		policyReconciler:        newPE(nil, "10.0.0.1", mockBpfClient),
 		clusterPolicyReconciler: clusterReconciler,
 	}
 	resp, err := s.EnforceNpToPod(context.Background(), &rpc.EnforceNpRequest{
@@ -709,7 +709,7 @@ func TestEnforceNpToPod_CachedClusterPolicyOnly_IngressRules(t *testing.T) {
 	}
 	mockBpfClient := &ebpf.MockBpfClient{}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cpe).Build()
-	clusterReconciler := controllers.NewClusterPolicyEndpointsReconciler(k8sClient, "10.0.0.1", mockBpfClient)
+	clusterReconciler := newCPE(k8sClient, "10.0.0.1", mockBpfClient)
 	_, err := clusterReconciler.Reconcile(context.Background(), controllers.EndpointRequest{
 		Endpoint: types.NamespacedName{Name: cpe.Name}, Parent: cpe.Spec.PolicyRef.Name})
 	require.NoError(t, err)
@@ -717,7 +717,7 @@ func TestEnforceNpToPod_CachedClusterPolicyOnly_IngressRules(t *testing.T) {
 	mockBpfClient.Reset()
 	mockBpfClient.AttachFirstPodInPodIdentifier = true
 	s := &server{
-		policyReconciler:        controllers.NewPolicyEndpointsReconciler(nil, "10.0.0.1", mockBpfClient),
+		policyReconciler:        newPE(nil, "10.0.0.1", mockBpfClient),
 		clusterPolicyReconciler: clusterReconciler,
 	}
 	_, err = s.EnforceNpToPod(context.Background(), &rpc.EnforceNpRequest{
@@ -728,4 +728,16 @@ func TestEnforceNpToPod_CachedClusterPolicyOnly_IngressRules(t *testing.T) {
 	cpKey := ebpf.PodStateKey{PodIdentifier: "nginx@default", MapKey: ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY}
 	assert.Equal(t, ebpf.POLICIES_APPLIED, mockBpfClient.IngressCpPodStateByIdentifier[cpKey], "ingress")
 	assert.Equal(t, ebpf.DEFAULT_ALLOW, mockBpfClient.EgressCpPodStateByIdentifier[cpKey], "egress")
+}
+
+// newPE is the network-policy half of controllers.NewReconcilers.
+func newPE(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient) *controllers.PolicyEndpointsReconciler {
+	pe, _ := controllers.NewReconcilers(k8sClient, nodeIP, ebpfClient)
+	return pe
+}
+
+// newCPE is the cluster-policy half of controllers.NewReconcilers.
+func newCPE(k8sClient client.Client, nodeIP string, ebpfClient ebpf.BpfClient) *controllers.ClusterPolicyEndpointsReconciler {
+	_, cpe := controllers.NewReconcilers(k8sClient, nodeIP, ebpfClient)
+	return cpe
 }
