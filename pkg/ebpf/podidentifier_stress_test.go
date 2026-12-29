@@ -153,7 +153,7 @@ func TestBpfClient_ConcurrentLifecycleKeepsShadowMapsConsistent(t *testing.T) {
 				case 4:
 					_ = client.UpdateClusterPolicyEbpfMaps(ident(i), nil, nil)
 				case 5:
-					_ = client.UpdatePodStateEbpfMaps(ident(i), POD_STATE_MAP_KEY, POLICIES_APPLIED, true, true)
+					_ = client.UpdatePodStateEbpfMaps(ident(i), POD_STATE_MAP_KEY, POLICIES_APPLIED, POLICIES_APPLIED, true, true)
 				}
 			}
 		}(int64(w + 1))

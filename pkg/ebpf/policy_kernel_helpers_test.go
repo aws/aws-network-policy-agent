@@ -30,6 +30,53 @@ func allowTCPPort(t *testing.T, policyMap goebpfmaps.BpfMap, peer netip.Addr, po
 	allowPorts(t, policyMap, peer, []v1alpha1.Port{{Protocol: &tcp, Port: &port}})
 }
 
+// allowUDPPort writes a policy entry for peer that allows only UDP to port.
+func allowUDPPort(t *testing.T, policyMap goebpfmaps.BpfMap, peer netip.Addr, port int32) {
+	t.Helper()
+	udp := corev1.ProtocolUDP
+	allowPorts(t, policyMap, peer, []v1alpha1.Port{{Protocol: &udp, Port: &port}})
+}
+
+func allowIngressTCPPort(t *testing.T, progs loadedFamily, peer netip.Addr, port int32) {
+	t.Helper()
+	allowTCPPort(t, progs.ingress, peer, port)
+	allowTCPPort(t, progs.egressProgramIngress, peer, port)
+}
+
+func allowIngressUDPPort(t *testing.T, progs loadedFamily, peer netip.Addr, port int32) {
+	t.Helper()
+	allowUDPPort(t, progs.ingress, peer, port)
+	allowUDPPort(t, progs.egressProgramIngress, peer, port)
+}
+
+func allowEgressTCPPort(t *testing.T, progs loadedFamily, peer netip.Addr, port int32) {
+	t.Helper()
+	allowTCPPort(t, progs.egress, peer, port)
+	allowTCPPort(t, progs.ingressProgramEgress, peer, port)
+}
+
+func writeIngressPodState(t *testing.T, progs loadedFamily, key, state int) {
+	t.Helper()
+	writeIngressPodStateGeneration(t, progs, key, state, 0)
+}
+
+func writeEgressPodState(t *testing.T, progs loadedFamily, key, state int) {
+	t.Helper()
+	writeEgressPodStateGeneration(t, progs, key, state, 0)
+}
+
+func writeIngressPodStateGeneration(t *testing.T, progs loadedFamily, key, state int, generation uint32) {
+	t.Helper()
+	writePodStateGeneration(t, progs.ingressPodState, key, state, generation)
+	writePodStateGeneration(t, progs.egressProgramIngressPodState, key, state, generation)
+}
+
+func writeEgressPodStateGeneration(t *testing.T, progs loadedFamily, key, state int, generation uint32) {
+	t.Helper()
+	writePodStateGeneration(t, progs.egressPodState, key, state, generation)
+	writePodStateGeneration(t, progs.ingressProgramEgressPodState, key, state, generation)
+}
+
 // policyKey is the policy map key for peer's host prefix.
 func policyKey(peer netip.Addr) []byte {
 	bits := peer.BitLen()

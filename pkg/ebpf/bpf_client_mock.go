@@ -258,7 +258,7 @@ func (m *MockBpfClient) UpdateClusterPolicyEbpfMaps(podIdentifier string, ingres
 	return nil
 }
 
-func (m *MockBpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, state int, updateIngress bool, updateEgress bool) error {
+func (m *MockBpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, ingressState int, egressState int, updateIngress bool, updateEgress bool) error {
 	m.CallLog = append(m.CallLog, "UpdatePodStateEbpfMaps")
 	if err := m.contextErr(podIdentifier); err != nil {
 		return err
@@ -266,22 +266,22 @@ func (m *MockBpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, st
 	if m.UpdatePodStateEbpfMapsErr != nil {
 		return m.UpdatePodStateEbpfMapsErr
 	}
-	m.recordPodState(podIdentifier, key, state)
+	m.recordPodState(podIdentifier, key, ingressState)
 	k := PodStateKey{PodIdentifier: podIdentifier, MapKey: key}
 	if key == POD_STATE_MAP_KEY {
 		if updateIngress {
-			m.LastIngressPodState = state
+			m.LastIngressPodState = ingressState
 			if m.IngressPodStateByIdentifier == nil {
 				m.IngressPodStateByIdentifier = map[PodStateKey]int{}
 			}
-			m.IngressPodStateByIdentifier[k] = state
+			m.IngressPodStateByIdentifier[k] = ingressState
 		}
 		if updateEgress {
-			m.LastEgressPodState = state
+			m.LastEgressPodState = egressState
 			if m.EgressPodStateByIdentifier == nil {
 				m.EgressPodStateByIdentifier = map[PodStateKey]int{}
 			}
-			m.EgressPodStateByIdentifier[k] = state
+			m.EgressPodStateByIdentifier[k] = egressState
 		}
 	}
 	if key == CLUSTER_POLICY_POD_STATE_MAP_KEY {
@@ -289,13 +289,13 @@ func (m *MockBpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, st
 			if m.IngressCpPodStateByIdentifier == nil {
 				m.IngressCpPodStateByIdentifier = map[PodStateKey]int{}
 			}
-			m.IngressCpPodStateByIdentifier[k] = state
+			m.IngressCpPodStateByIdentifier[k] = ingressState
 		}
 		if updateEgress {
 			if m.EgressCpPodStateByIdentifier == nil {
 				m.EgressCpPodStateByIdentifier = map[PodStateKey]int{}
 			}
-			m.EgressCpPodStateByIdentifier[k] = state
+			m.EgressCpPodStateByIdentifier[k] = egressState
 		}
 	}
 	return nil

@@ -851,7 +851,7 @@ func (r *PolicyEndpointsReconciler) updateeBPFMaps(podIdentifier string,
 		pinEgress := egressState == ebpf.POLICIES_APPLIED
 		refreshErr = fmt.Errorf("update ingress/egress maps for podIdentifier %s: %w", podIdentifier, refreshErr)
 		if pinIngress || pinEgress {
-			if err := r.ebpfClient.UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, pinIngress, pinEgress); err != nil {
+			if err := r.ebpfClient.UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, ebpf.POLICIES_APPLIED, pinIngress, pinEgress); err != nil {
 				return errors.Join(refreshErr, fmt.Errorf("pin pod_state to POLICIES_APPLIED for podIdentifier %s: %w", podIdentifier, err))
 			}
 		}

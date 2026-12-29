@@ -24,6 +24,12 @@
 #define ACTION_DENY 0
 #define ACTION_ALLOW 1
 #define ACTION_PASS 2
+#define CT_VERDICT_DENY 0
+#define CT_VERDICT_ALLOW 1
+#define CT_OWNER_INGRESS 1
+#define CT_OWNER_EGRESS 2
+#define CURRENT_DIRECTION CT_OWNER_EGRESS
+#define OPPOSITE_DIRECTION CT_OWNER_INGRESS
 #define MAX_RULE_PRIORITY 65536
 #define ADMIN_TIER_PRIORITY_LIMIT 1000
 #define NETWORK_POLICY_TIER_PRIORITY 1500
@@ -91,6 +97,12 @@ struct conntrack_key {
 struct conntrack_value {
    __u64 val; // the pod's network policy and cluster policy state pair
    __u64 last_seen; // monotonic ns when the datapath last saw this flow
+   __u32 np_generation; // namespaced policy generation for the selected pod
+   __u32 cp_generation; // cluster policy generation for the selected pod
+   __u8 owner_direction; // hook direction whose policy opened this flow
+   __u8 verdict; // CT_VERDICT_ALLOW or CT_VERDICT_DENY under that policy
+   __u8 opener_unknown; // first seen without its SYN, so either side may have opened it
+   __u8 pad[5];
 };
 
 struct data_t {
@@ -125,11 +137,42 @@ struct bpf_map_def_pvt SEC("maps") egress_map = {
 
 struct pod_state {
     __u8 state; // 0 => POLICIES_APPLIED, 1 => DEFAULT_ALLOW, 2 => DEFAULT_DENY
+	__u8 pad[3];
+	__u32 generation;
 };
 
 struct bpf_map_def_pvt SEC("maps") egress_pod_state_map = {
     .type        = BPF_MAP_TYPE_HASH,
     .key_size    = sizeof(__u32), // network policy key 0, cluster policy key 1
+    .value_size  = sizeof(struct pod_state),
+    .max_entries = 2,
+	.map_flags = BPF_F_NO_PREALLOC,
+    .pinning     = PIN_GLOBAL_NS,
+};
+
+// Copies of the ingress program's maps, for rechecking flows ingress policy opened. The
+// names differ from the originals because both programs pin under the same prefix.
+struct bpf_map_def_pvt SEC("maps") cp_ingress_map_mirror = {
+	.type = BPF_MAP_TYPE_LPM_TRIE,
+	.key_size = sizeof(struct lpm_trie_key),
+	.value_size = sizeof(struct lpm_cp_trie_val[MAX_PORT_PROTOCOL]),
+	.max_entries = 65536,
+	.map_flags = BPF_F_NO_PREALLOC,
+	.pinning = PIN_GLOBAL_NS,
+};
+
+struct bpf_map_def_pvt SEC("maps") ingress_map_mirror = {
+	.type = BPF_MAP_TYPE_LPM_TRIE,
+	.key_size = sizeof(struct lpm_trie_key),
+	.value_size = sizeof(struct lpm_trie_val[MAX_PORT_PROTOCOL]),
+	.max_entries = 65536,
+	.map_flags = BPF_F_NO_PREALLOC,
+	.pinning = PIN_GLOBAL_NS,
+};
+
+struct bpf_map_def_pvt SEC("maps") ingress_pod_state_map_mirror = {
+    .type        = BPF_MAP_TYPE_HASH,
+    .key_size    = sizeof(__u32),
     .value_size  = sizeof(struct pod_state),
     .max_entries = 2,
 	.map_flags = BPF_F_NO_PREALLOC,
@@ -146,14 +189,38 @@ struct bpf_map_def_pvt aws_tcp_reset_pending;
 
 #include "rst_on_deny.h"
 
-static __always_inline int evaluateClusterPolicyByLookUp(struct keystruct trie_key, struct conntrack_key flow_key, __u32 *admin_tier_priority, __u8 *baseline_tier_action, __u32 *baseline_tier_priority) {
+static __always_inline void record_conntrack(struct conntrack_key *flow_key, __u64 last_seen,
+		struct pod_state *clusterpolicy_pst, struct pod_state *pst, __u8 owner_direction, __u8 verdict, bool opener_unknown) {
+	struct conntrack_value flow_val = {};
+	flow_val.val = GET_CT_VAL(clusterpolicy_pst->state, pst->state);
+	flow_val.last_seen = last_seen;
+	flow_val.np_generation = pst->generation;
+	flow_val.cp_generation = clusterpolicy_pst->generation;
+	flow_val.owner_direction = owner_direction;
+	flow_val.verdict = verdict;
+	flow_val.opener_unknown = opener_unknown;
+	bpf_map_update_elem(&aws_conntrack_map, flow_key, &flow_val, 0); // 0 - BPF_ANY
+}
+
+// Reports whether the entry's verdict was reached under the policies now applied
+// to owner_direction. pst and clusterpolicy_pst are that direction's state.
+static __always_inline bool conntrack_entry_current(struct conntrack_value *flow_val,
+		struct pod_state *clusterpolicy_pst, struct pod_state *pst, __u8 owner_direction) {
+	return clusterpolicy_pst != NULL && pst != NULL &&
+		flow_val->val == GET_CT_VAL(clusterpolicy_pst->state, pst->state) &&
+		flow_val->np_generation == pst->generation &&
+		flow_val->cp_generation == clusterpolicy_pst->generation &&
+		flow_val->owner_direction == owner_direction;
+}
+
+static __always_inline int evaluateClusterPolicyByLookUpMap(void *cp_map, struct keystruct trie_key, struct conntrack_key flow_key, __u32 *admin_tier_priority, __u8 *baseline_tier_action, __u32 *baseline_tier_priority) {
 
 	__u32 admin_tier_action = ACTION_PASS;
 	*baseline_tier_action = ACTION_PASS;
 	*admin_tier_priority = MAX_RULE_PRIORITY;
 	*baseline_tier_priority = MAX_RULE_PRIORITY;
 
-	struct lpm_cp_trie_val *trie_val = bpf_map_lookup_elem(&cp_egress_map, &trie_key);
+	struct lpm_cp_trie_val *trie_val = bpf_map_lookup_elem(cp_map, &trie_key);
 
 	if (trie_val == NULL) {
 		// No cluster policy rules exist, so we pass by default
@@ -188,9 +255,9 @@ static __always_inline int evaluateClusterPolicyByLookUp(struct keystruct trie_k
 	return admin_tier_action;
 }
 
-static __always_inline int evaluateNamespacePolicyByLookUp(struct keystruct trie_key, struct conntrack_key flow_key, int pod_state) {
+static __always_inline int evaluateNamespacePolicyByLookUpMap(void *policy_map, struct keystruct trie_key, struct conntrack_key flow_key, int pod_state) {
 	//Check if it's in the allowed list
-	struct lpm_trie_val *trie_val = bpf_map_lookup_elem(&egress_map, &trie_key);
+	struct lpm_trie_val *trie_val = bpf_map_lookup_elem(policy_map, &trie_key);
 
 	if (trie_val == NULL) {
 		if (pod_state != POLICIES_APPLIED) {
@@ -228,17 +295,8 @@ static __always_inline int evaluateNamespacePolicyByLookUp(struct keystruct trie
 	return ACTION_DENY;
 }
 
-// record_flow is false for a TCP RST that starts no known flow while TCP reset
-// on deny is on. The ingress program's RST can reach here as the pod's own
-// (its pending entry overwritten by a second SYN on the tuple, or evicted),
-// and a flow recorded for it would let the client's packets on that tuple in
-// as replies, without ingress evaluation. With the flag off no such RST
-// exists, so pods' RSTs are recorded as before.
-static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntrack_key flow_key, __u8 pod_state_val, struct data_t *evt, int pod_state,
-	bool record_flow) {
-
-		struct conntrack_value flow_val = {};
-		flow_val.last_seen = bpf_ktime_get_ns();
+static __always_inline int evaluateFlow(void *cp_map, void *policy_map, struct keystruct trie_key,
+		struct conntrack_key flow_key, struct data_t *evt, int pod_state) {
 
 		__u32 admin_tier_priority;
 		__u8 baseline_tier_action;
@@ -263,7 +321,7 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 		// 5. If baseline tier action is PASS, enforce default pod policy (DEFAULT_ALLOW or DEFAULT_DENY)
 
 		
-		int admin_tier_action = evaluateClusterPolicyByLookUp(trie_key, flow_key, &admin_tier_priority, &baseline_tier_action, &baseline_tier_priority);
+		int admin_tier_action = evaluateClusterPolicyByLookUpMap(cp_map, trie_key, flow_key, &admin_tier_priority, &baseline_tier_action, &baseline_tier_priority);
 		if (admin_tier_priority <= ADMIN_TIER_PRIORITY_LIMIT) {
 			// Enforce the lowest priority action. Deny always takes precedence on same priority
 			effective_action = admin_tier_action;
@@ -275,9 +333,6 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 				return BPF_DROP;
 			}
 			case ACTION_ALLOW: {
-				flow_val.val = pod_state_val;
-				if (record_flow)
-					bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 				evt->verdict = 1;
 				evt->tier = ADMIN_TIER;
 				if (policy_scope_allows_accept()) {
@@ -290,13 +345,10 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 			}
 		}
 
-		int verdict = evaluateNamespacePolicyByLookUp(trie_key, flow_key, pod_state);
+		int verdict = evaluateNamespacePolicyByLookUpMap(policy_map, trie_key, flow_key, pod_state);
 
 		switch (verdict){
 		case ACTION_ALLOW:{
-			flow_val.val = pod_state_val;
-			if (record_flow)
-				bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0); // 0 - BPF_ANY
 			evt->verdict = 1;
 			evt->tier = NETWORK_POLICY_TIER;
 			if (policy_scope_allows_accept()) {
@@ -323,9 +375,6 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 				return BPF_DROP;
 			}
 			case ACTION_ALLOW: {
-				flow_val.val = pod_state_val;
-				if (record_flow)
-					bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 				evt->verdict = 1;
 				evt->tier = BASELINE_TIER;
 				if (policy_scope_allows_accept()) {
@@ -336,9 +385,6 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 			case ACTION_PASS: {
 				switch (pod_state) {
 				case DEFAULT_ALLOW: {
-					flow_val.val = pod_state_val;
-					if (record_flow)
-						bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 					evt->verdict = 1;
 					evt->tier = DEFAULT_TIER;
 					if (policy_scope_allows_accept()) {
@@ -359,6 +405,45 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 	return BPF_DROP;
 }
 
+// Reports whether either side may have opened the flow. Without a SYN to go by,
+// a non-TCP flow first seen while no policy applied to the pod could be either's.
+// If policy then denies it, its entry is deleted: a stored deny would block the
+// replies if the other side opened the flow.
+static __always_inline bool opener_unknown(struct conntrack_value *val, __u8 protocol) {
+	return val->opener_unknown ||
+		(protocol != IPPROTO_TCP && val->val == CT_VAL_DEFAULT_ALLOW_DEFAULT_ALLOW);
+}
+
+// Returns the verdict for a packet of a known flow, evaluating it again if the
+// policies of the direction that opened the flow have changed. A deny is always
+// evaluated again, so that each denied packet is logged.
+static __always_inline int conntrack_verdict_or_recheck(void *cp_map, void *policy_map, struct keystruct trie_key,
+	struct conntrack_key flow_key, struct conntrack_value *flow_val, struct pod_state *clusterpolicy_pst,
+	struct pod_state *pst, struct data_t *evt, __u8 owner_direction) {
+	if (flow_val->verdict == CT_VERDICT_ALLOW &&
+			conntrack_entry_current(flow_val, clusterpolicy_pst, pst, owner_direction)) {
+		flow_val->last_seen = bpf_ktime_get_ns();
+		return BPF_OK;
+	}
+	if (clusterpolicy_pst == NULL || pst == NULL) {
+		evt->verdict = 0;
+		evt->tier = ERROR_TIER;
+		emit_deny_event(evt);
+		return BPF_DROP;
+	}
+
+	bool unknown_opener = opener_unknown(flow_val, flow_key.protocol);
+	int ret = evaluateFlow(cp_map, policy_map, trie_key, flow_key, evt, pst->state);
+	if (ret == BPF_OK) {
+		record_conntrack(&flow_key, bpf_ktime_get_ns(), clusterpolicy_pst, pst, owner_direction, CT_VERDICT_ALLOW, unknown_opener);
+	} else if (unknown_opener) {
+		bpf_map_delete_elem(&aws_conntrack_map, &flow_key);
+	} else {
+		// last_seen is kept, so denied packets don't keep the entry from being cleaned up.
+		record_conntrack(&flow_key, flow_val->last_seen, clusterpolicy_pst, pst, owner_direction, CT_VERDICT_DENY, false);
+	}
+	return ret;
+}
 
 SEC("tc_cls")
 int handle_egress(struct __sk_buff *skb)
@@ -525,6 +610,8 @@ int handle_egress(struct __sk_buff *skb)
 
 		struct pod_state *clusterpolicy_pst = bpf_map_lookup_elem(&egress_pod_state_map, &CLUSTER_NETWORK_POLICY_KEY);
 		struct pod_state *pst = bpf_map_lookup_elem(&egress_pod_state_map, &NETWORK_POLICY_KEY);
+		struct pod_state *opposite_clusterpolicy_pst = bpf_map_lookup_elem(&ingress_pod_state_map_mirror, &CLUSTER_NETWORK_POLICY_KEY);
+		struct pod_state *opposite_pst = bpf_map_lookup_elem(&ingress_pod_state_map_mirror, &NETWORK_POLICY_KEY);
 
 		// There should always be an entry in pod_state_map. pst returned in above line should never be null.
 		if ((pst == NULL) || (clusterpolicy_pst == NULL)) {
@@ -534,31 +621,15 @@ int handle_egress(struct __sk_buff *skb)
 			return BPF_DROP;
 		}
 
-		__u8 ct_pod_state_val = GET_CT_VAL(clusterpolicy_pst->state, pst->state);
-
 		// Check if it's an existing flow
 		flow_val = bpf_map_lookup_elem(&aws_conntrack_map, &flow_key);
 
 		if (flow_val != NULL) {
-			// If the pod state matches, allow the packet
-			if (flow_val->val == ct_pod_state_val) {
-				// bpf_map_lookup_elem returns a pointer into the map's value
-				// memory, so this store updates the entry in place and no
-				// bpf_map_update_elem is needed. Refreshing last_seen here is
-				// what lets the userspace GC tell a reused flow from a stale one.
-				flow_val->last_seen = bpf_ktime_get_ns();
-				return BPF_OK;
+			if (is_tcp_syn) {
+				flow_val->opener_unknown = 0;
 			}
-
-			// Evaluate the flow again if the pod state has changed and take the decision based on it
-			if (flow_val->val != ct_pod_state_val) {
-				int ret = evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state, true);
-				if (ret == BPF_DROP) {
-					bpf_map_delete_elem(&aws_conntrack_map, &flow_key);
-					return BPF_DROP;
-				}
-				return BPF_OK;
-			}
+			return conntrack_verdict_or_recheck(&cp_egress_map, &egress_map, trie_key, flow_key, flow_val,
+				clusterpolicy_pst, pst, &evt, CURRENT_DIRECTION);
 		}
 
 		//Check for the reverse flow entry in the conntrack table
@@ -573,18 +644,33 @@ int handle_egress(struct __sk_buff *skb)
 		//Check if it's a response packet
 		reverse_flow_val = bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key);
 
+		bool record_flow = true;
 		// A SYN without ACK opens a connection, so it is evaluated even when its
-		// reversed tuple is an allowed flow: the key has no direction or TCP state.
-		if (reverse_flow_val != NULL && !is_tcp_syn) {
-			// Stored in place through the map value pointer, as above.
-			reverse_flow_val->last_seen = bpf_ktime_get_ns();
-			return BPF_OK;
+		// reversed tuple is a flow: the key has no direction or TCP state.
+		if (reverse_flow_val != NULL && is_tcp_syn && reverse_flow_val->verdict == CT_VERDICT_DENY) {
+			bpf_map_delete_elem(&aws_conntrack_map, &reverse_flow_key);
+		} else if (reverse_flow_val != NULL && reverse_flow_val->verdict == CT_VERDICT_DENY &&
+				conntrack_entry_current(reverse_flow_val, opposite_clusterpolicy_pst, opposite_pst, OPPOSITE_DIRECTION)) {
+			// A flow denied to its opener doesn't stop this side from sending what
+			// its own policy allows, but that records no flow.
+			record_flow = false;
+		} else if (reverse_flow_val != NULL && !is_tcp_syn) {
+			return conntrack_verdict_or_recheck(&cp_ingress_map_mirror, &ingress_map_mirror, trie_key,
+				reverse_flow_key, reverse_flow_val, opposite_clusterpolicy_pst, opposite_pst, &evt, OPPOSITE_DIRECTION);
 		}
 
 		// If we reach here, it means it's a new flow or a non-matching response.
-		// With TCP reset on deny on, a RST is evaluated but starts no flow; see
-		// evaluateFlow. The flag is read only for RSTs.
-		return evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state, !(is_tcp_rst && tcp_reset_on_deny_enabled()));
+		// With TCP reset on deny on, a RST is evaluated but starts no flow. The
+		// ingress program's RST can reach here as the pod's own (its pending
+		// entry overwritten by a second SYN on the tuple, or evicted), and a flow
+		// recorded for it would let the client's packets on that tuple in as
+		// replies, without ingress evaluation. The flag is read only for RSTs.
+		int verdict = evaluateFlow(&cp_egress_map, &egress_map, trie_key, flow_key, &evt, pst->state);
+		if (verdict == BPF_OK && record_flow && !(is_tcp_rst && tcp_reset_on_deny_enabled())) {
+			record_conntrack(&flow_key, bpf_ktime_get_ns(), clusterpolicy_pst, pst, CURRENT_DIRECTION, CT_VERDICT_ALLOW,
+				flow_key.protocol == IPPROTO_TCP && !is_tcp_syn);
+		}
+		return verdict;
 	}
 	if (ether->h_proto == NPA_ETH_P_ARP) {
 		return BPF_OK;

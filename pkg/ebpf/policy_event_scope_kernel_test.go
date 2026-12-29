@@ -134,6 +134,20 @@ func TestPolicyEventScopeKernel(t *testing.T) {
 				"scope deny: a denied connection still writes DENY")
 
 			require.NoError(t, writeTCConfig(progs.config, false, POLICY_EVENT_SCOPE_ALL))
+
+			established := tcpSegment{src: fam.client, dst: fam.pod, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.ingressFD, established.packet())
+			require.Equal(t, uint32(tcActOK), verdict)
+			clearMap(t, progs.ingress)
+			writeIngressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			readPolicyEventVerdicts(t, rd, verdictOffset)
+			established.flags = tcpFlagAck
+			for range 3 {
+				verdict, _ = testRun(t, progs.ingressFD, established.packet())
+				require.Equal(t, uint32(tcActShot), verdict)
+			}
+			assert.Equal(t, []uint32{policyEventVerdictDeny, policyEventVerdictDeny, policyEventVerdictDeny},
+				readPolicyEventVerdicts(t, rd, verdictOffset), "every packet denied on an open flow writes DENY")
 		})
 	}
 }

@@ -40,7 +40,7 @@ import (
 	"unsafe"
 )
 
-// mapsForDirection returns a BpfData with the three maps required by
+// mapsForDirection returns a BpfData with the maps required by
 // loadBPFProgram for the given direction.
 func mapsForDirection(direction string, progFD int) goelf.BpfData {
 	names := utils.NamespacedBPFMapsForDirection(direction)
@@ -151,16 +151,8 @@ func TestLoadBPFProgram(t *testing.T) {
 	ingressPinPath := utils.GetBPFPinPathFromPodIdentifier(podID, "ingress")
 	egressPinPath := utils.GetBPFPinPathFromPodIdentifier(podID, "egress")
 
-	ingressMaps := map[string]goebpfmaps.BpfMap{
-		utils.TC_INGRESS_MAP:                {MapFD: 100},
-		utils.TC_CLUSTER_POLICY_INGRESS_MAP: {MapFD: 102},
-		utils.TC_INGRESS_POD_STATE_MAP:      {MapFD: 104},
-	}
-	egressMaps := map[string]goebpfmaps.BpfMap{
-		utils.TC_EGRESS_MAP:                {MapFD: 200},
-		utils.TC_CLUSTER_POLICY_EGRESS_MAP: {MapFD: 202},
-		utils.TC_EGRESS_POD_STATE_MAP:      {MapFD: 204},
-	}
+	ingressMaps := mapsForDirection("ingress", 7).Maps
+	egressMaps := mapsForDirection("egress", 7).Maps
 
 	// dropMap returns a copy of maps with one entry removed.
 	dropMap := func(src map[string]goebpfmaps.BpfMap, drop string) map[string]goebpfmaps.BpfMap {
@@ -373,11 +365,7 @@ func TestLoadBPFProgram_RetryAfterPartialLoad(t *testing.T) {
 		utils.TC_CLUSTER_POLICY_INGRESS_MAP: {MapFD: 102},
 		// TC_INGRESS_POD_STATE_MAP absent — triggers the missing-map error
 	}
-	fullMaps := map[string]goebpfmaps.BpfMap{
-		utils.TC_INGRESS_MAP:                {MapFD: 110},
-		utils.TC_CLUSTER_POLICY_INGRESS_MAP: {MapFD: 112},
-		utils.TC_INGRESS_POD_STATE_MAP:      {MapFD: 114},
-	}
+	fullMaps := mapsForDirection("ingress", 9).Maps
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -557,10 +545,40 @@ func TestBpfClient_UpdatePodStateEbpfMaps(t *testing.T) {
 				egressPgmInfo:  sampleEgressPgmInfo,
 			}
 			testBpfClient.policyEndpointeBPFContext.Store(tt.podIdentifier, sampleBPFContext)
-			gotErr := testBpfClient.UpdatePodStateEbpfMaps(tt.podIdentifier, POD_STATE_MAP_KEY, tt.state, true, true)
+			gotErr := testBpfClient.UpdatePodStateEbpfMaps(tt.podIdentifier, POD_STATE_MAP_KEY, tt.state, tt.state, true, true)
 			assert.Equal(t, gotErr, tt.wantErr)
 		})
 	}
+}
+
+// Only the ingress program is loaded, as when an earlier agent's egress program
+// is still attached: the copy of the egress state must be written all the same.
+func TestBpfClient_UpdatePodStateEbpfMaps_OneProgramLoaded(t *testing.T) {
+	client := &bpfClient{policyEndpointeBPFContext: new(sync.Map)}
+	client.policyEndpointeBPFContext.Store("app@ns", BPFContext{ingressPgmInfo: mapsForDirection("ingress", 7)})
+	written := map[string]pod_state{}
+	orig := writePodStateMapEntry
+	defer func() { writePodStateMapEntry = orig }()
+	writePodStateMapEntry = func(_ goebpfmaps.BpfMap, _ uint32, value pod_state, label string, _ bool) error {
+		written[label] = value
+		return nil
+	}
+
+	assert.NoError(t, client.UpdatePodStateEbpfMaps("app@ns", POD_STATE_MAP_KEY, DEFAULT_DENY, DEFAULT_ALLOW, true, true))
+	assert.Len(t, written, 2)
+	assert.Equal(t, uint8(DEFAULT_DENY), written["ingress"].state)
+	assert.Equal(t, uint8(DEFAULT_ALLOW), written["ingress-program-egress"].state)
+}
+
+func TestNextPodStateGeneration(t *testing.T) {
+	const pod, earlier = "app@ns", uint32(1000)
+	client := &bpfClient{}
+	assert.Equal(t, earlier+1, client.nextPodStateGeneration(pod, POD_STATE_MAP_KEY, earlier), "continues from the recovered map")
+	assert.Equal(t, earlier+2, client.nextPodStateGeneration(pod, POD_STATE_MAP_KEY, 0), "never goes back while the agent runs")
+
+	start := uint32(time.Now().Unix())
+	assert.Greater(t, (&bpfClient{}).nextPodStateGeneration(pod, POD_STATE_MAP_KEY, 0), start,
+		"new maps start past the generations an earlier agent used")
 }
 
 func TestCheckAndUpdateBPFBinaries(t *testing.T) {
@@ -1423,18 +1441,22 @@ func newRaceTestBpfClient(t *testing.T) (*bpfClient, map[string][]byte) {
 	seed, err := fwRuleProcessor.ComputeMapEntriesFromEndpointRules(nil)
 	assert.NoError(t, err)
 	client := &bpfClient{
-		hostMask:                        "/32",
-		fwRuleProcessor:                 fwRuleProcessor,
-		policyEndpointeBPFContext:       new(sync.Map),
-		ingressPodToProgMap:             new(sync.Map),
-		egressPodToProgMap:              new(sync.Map),
-		ingressProgToPodsMap:            new(sync.Map),
-		egressProgToPodsMap:             new(sync.Map),
-		ingressInMemoryMap:              new(sync.Map),
-		egressInMemoryMap:               new(sync.Map),
-		clusterPolicyIngressInMemoryMap: new(sync.Map),
-		clusterPolicyEgressInMemoryMap:  new(sync.Map),
-		deletedPods:                     new(sync.Map),
+		hostMask:                                     "/32",
+		fwRuleProcessor:                              fwRuleProcessor,
+		policyEndpointeBPFContext:                    new(sync.Map),
+		ingressPodToProgMap:                          new(sync.Map),
+		egressPodToProgMap:                           new(sync.Map),
+		ingressProgToPodsMap:                         new(sync.Map),
+		egressProgToPodsMap:                          new(sync.Map),
+		ingressInMemoryMap:                           new(sync.Map),
+		egressInMemoryMap:                            new(sync.Map),
+		clusterPolicyIngressInMemoryMap:              new(sync.Map),
+		clusterPolicyEgressInMemoryMap:               new(sync.Map),
+		ingressProgramEgressInMemoryMap:              new(sync.Map),
+		egressProgramIngressInMemoryMap:              new(sync.Map),
+		clusterPolicyIngressProgramEgressInMemoryMap: new(sync.Map),
+		clusterPolicyEgressProgramIngressInMemoryMap: new(sync.Map),
+		deletedPods:                                  new(sync.Map),
 	}
 	return client, seed
 }
@@ -1671,7 +1693,7 @@ func TestBpfClient_PodStateWritersWaitForPodIdentifierLock(t *testing.T) {
 	podIdentifier := utils.GetPodIdentifier("ds-old", "ns")
 	writers := map[string]func() error{
 		"UpdatePodStateEbpfMaps": func() error {
-			return client.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, DEFAULT_ALLOW, true, true)
+			return client.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, DEFAULT_ALLOW, DEFAULT_ALLOW, true, true)
 		},
 		"CreatePodStateEbpfEntryIfNotExists": func() error {
 			return client.CreatePodStateEbpfEntryIfNotExists(podIdentifier, CLUSTER_POLICY_POD_STATE_MAP_KEY, DEFAULT_ALLOW)
@@ -1745,6 +1767,62 @@ func TestBpfClient_ReAttachEbpfProbes_ReleasesPodIdentifierLocks(t *testing.T) {
 	assert.Equal(t, 7, value.(BPFContext).ingressPgmInfo.Program.ProgFD)
 	assert.Equal(t, 9, value.(BPFContext).egressPgmInfo.Program.ProgFD)
 	assert.Zero(t, client.podIdentifierLocks.len())
+}
+
+func TestBpfClient_ReAttachEbpfProbes_SeedsMirroredPodStateAfterBothDirectionsAttach(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	client.ingressBinary, client.egressBinary = "ingress.bpf.o", "egress.bpf.o"
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	podIdentifier := utils.GetPodIdentifier("app-a", "ns")
+	ingressPinPath := utils.GetBPFPinPathFromPodIdentifier(podIdentifier, "ingress")
+	egressPinPath := utils.GetBPFPinPathFromPodIdentifier(podIdentifier, "egress")
+	client.interfaceNametoIngressPinPath = map[string]string{"eni1": ingressPinPath}
+	client.interfaceNametoEgressPinPath = map[string]string{"eni1": egressPinPath}
+
+	loaded := func(direction, pinPath string, progFD int) map[string]goelf.BpfData {
+		d := mapsForDirection(direction, progFD)
+		d.Maps[utils.TC_INGRESS_POD_STATE_MAP] = goebpfmaps.BpfMap{MapFD: 201}
+		d.Maps[utils.TC_EGRESS_POD_STATE_MAP] = goebpfmaps.BpfMap{MapFD: 202}
+		return map[string]goelf.BpfData{pinPath: d}
+	}
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(client.ingressBinary, podIdentifier).Return(loaded("ingress", ingressPinPath, 7), nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(client.egressBinary, podIdentifier).Return(loaded("egress", egressPinPath, 9), nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("eni1", 7, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace("eni1", 9, gomock.Any()).Return(nil)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	type write struct {
+		key   uint32
+		label string
+	}
+	var writes []write
+	origWritePodStateMapEntry := writePodStateMapEntry
+	writePodStateMapEntry = func(mapToUpdate goebpfmaps.BpfMap, keyval uint32, value pod_state, label string, createOnly bool) error {
+		if mapToUpdate.MapFD != 0 && !createOnly {
+			writes = append(writes, write{key: keyval, label: label})
+		}
+		return nil
+	}
+	defer func() { writePodStateMapEntry = origWritePodStateMapEntry }()
+
+	assert.NoError(t, client.ReAttachEbpfProbes())
+	assert.ElementsMatch(t, []write{
+		{key: uint32(POD_STATE_MAP_KEY), label: "ingress"},
+		{key: uint32(POD_STATE_MAP_KEY), label: "egress-program-ingress"},
+		{key: uint32(POD_STATE_MAP_KEY), label: "egress"},
+		{key: uint32(POD_STATE_MAP_KEY), label: "ingress-program-egress"},
+		{key: uint32(CLUSTER_POLICY_POD_STATE_MAP_KEY), label: "ingress"},
+		{key: uint32(CLUSTER_POLICY_POD_STATE_MAP_KEY), label: "egress-program-ingress"},
+		{key: uint32(CLUSTER_POLICY_POD_STATE_MAP_KEY), label: "egress"},
+		{key: uint32(CLUSTER_POLICY_POD_STATE_MAP_KEY), label: "ingress-program-egress"},
+	}, writes)
 }
 
 func TestShadowMapForLocked_RejectsUnexpectedCacheValue(t *testing.T) {
@@ -2196,15 +2274,11 @@ func loadedProgram(t *testing.T, podIdentifier, direction string) (map[string]go
 	if direction == "egress" {
 		mapName, podStateMapName, clusterPolicyMapName = utils.TC_EGRESS_MAP, utils.TC_EGRESS_POD_STATE_MAP, utils.TC_CLUSTER_POLICY_EGRESS_MAP
 	}
-	// loadBPFProgram requires only this direction's three maps.
-	return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): {
-		Program: goebpfprogs.BpfProgram{ProgFD: progFD},
-		Maps: map[string]goebpfmaps.BpfMap{
-			mapName:              {MapID: uint32(progFD), MapFD: testMapFD},
-			podStateMapName:      {MapFD: testPodStateMapFD},
-			clusterPolicyMapName: {MapFD: testClusterPolicyMapFD},
-		},
-	}}, progFD
+	prog := mapsForDirection(direction, progFD)
+	prog.Maps[mapName] = goebpfmaps.BpfMap{MapID: uint32(progFD), MapFD: testMapFD}
+	prog.Maps[podStateMapName] = goebpfmaps.BpfMap{MapFD: testPodStateMapFD}
+	prog.Maps[clusterPolicyMapName] = goebpfmaps.BpfMap{MapFD: testClusterPolicyMapFD}
+	return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): prog}, progFD
 }
 
 // assertUnpinnedMapFDs checks each map pin was unpinned through its own map,
@@ -2911,7 +2985,7 @@ func TestBpfClient_deleteBPFProgramAndMaps_ReturnsUnpinErrors(t *testing.T) {
 			seedLastPodOfIdentifier(t, client, podIdentifier, utils.GetPodNamespacedName("app-a", "ns"), 100, 101)
 
 			assert.ErrorContains(t, client.deleteBPFProgramAndMaps(podIdentifier, "ingress"), "unpin failed")
-			assert.Len(t, bpffs.unpinned, 4, "every pin is still attempted")
+			assert.Len(t, bpffs.unpinned, 1+len(utils.NamespacedBPFMapsForDirection("ingress")), "every pin is still attempted")
 		})
 	}
 }

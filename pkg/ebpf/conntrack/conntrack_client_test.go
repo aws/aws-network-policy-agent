@@ -63,17 +63,27 @@ func TestConntrackKeyV6Shape(t *testing.T) {
 }
 
 // TestConntrackValLayout guards ConntrackVal against drifting from the C
-// struct conntrack_value: 8 byte val + 8 byte last_seen.
+// struct conntrack_value.
 func TestConntrackValLayout(t *testing.T) {
 	val := utils.ConntrackVal{}
-	assert.Equal(t, uintptr(16), unsafe.Sizeof(val),
-		"ConntrackVal size must be 16 bytes to match BPF struct conntrack_value")
+	assert.Equal(t, uintptr(32), unsafe.Sizeof(val),
+		"ConntrackVal size must be 32 bytes to match BPF struct conntrack_value")
 	assert.Equal(t, uintptr(8), unsafe.Sizeof(val.Value),
 		"Value must be 8 bytes to match __u64 val")
 
 	lastSeenOffset := unsafe.Offsetof(val.LastSeen)
 	assert.Equal(t, uintptr(8), lastSeenOffset,
 		"ConntrackVal.LastSeen must be at offset 8")
+	assert.Equal(t, uintptr(16), unsafe.Offsetof(val.NPGeneration),
+		"ConntrackVal.NPGeneration must be at offset 16")
+	assert.Equal(t, uintptr(20), unsafe.Offsetof(val.CPGeneration),
+		"ConntrackVal.CPGeneration must be at offset 20")
+	assert.Equal(t, uintptr(24), unsafe.Offsetof(val.OwnerDirection),
+		"ConntrackVal.OwnerDirection must be at offset 24")
+	assert.Equal(t, uintptr(25), unsafe.Offsetof(val.Verdict),
+		"ConntrackVal.Verdict must be at offset 25")
+	assert.Equal(t, uintptr(26), unsafe.Offsetof(val.OpenerUnknown),
+		"ConntrackVal.OpenerUnknown must be at offset 26")
 }
 
 func TestEntryActiveFromRead(t *testing.T) {

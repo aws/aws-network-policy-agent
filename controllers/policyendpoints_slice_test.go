@@ -672,7 +672,7 @@ func TestPolicySlices_MapReclamation(t *testing.T) {
 		// A ClusterNetworkPolicy independently programmed the cluster half of the pod-state
 		// map. The namespaced tier must never write that key, only seed it when absent.
 		require.NoError(t, fx.bpf.UpdatePodStateEbpfMaps(nginx,
-			ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, true, true))
+			ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, ebpf.POLICIES_APPLIED, true, true))
 
 		// The policy stops selecting the pod. Nothing else tracks the identifier, so the
 		// namespaced tier drops to its baseline.

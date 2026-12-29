@@ -150,7 +150,9 @@ var (
 )
 
 type pod_state struct {
-	state uint8
+	state      uint8
+	_          [3]byte
+	generation uint32
 }
 
 func msSince(start time.Time) float64 {
@@ -177,7 +179,7 @@ type BpfClient interface {
 	DeleteBPFProbes(pod types.NamespacedName, podIdentifier string) error
 	UpdateClusterPolicyEbpfMaps(podIdentifier string, ingressFirewallRules []fwrp.EbpfFirewallRules, egressFirewallRules []fwrp.EbpfFirewallRules) error
 	UpdateEbpfMaps(podIdentifier string, ingressFirewallRules []fwrp.EbpfFirewallRules, egressFirewallRules []fwrp.EbpfFirewallRules) error
-	UpdatePodStateEbpfMaps(podIdentifier string, key int, state int, updateIngress bool, updateEgress bool) error
+	UpdatePodStateEbpfMaps(podIdentifier string, key int, ingressState int, egressState int, updateIngress bool, updateEgress bool) error
 	ReAttachEbpfProbes() error
 	GetNetworkPolicyMode() string
 	CreatePodStateEbpfEntryIfNotExists(podIdentifier string, key int, state int) error
@@ -212,20 +214,24 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 
 	ebpfClient := &bpfClient{
 		// Maps PolicyEndpoint resource to it's eBPF context
-		policyEndpointeBPFContext:       new(sync.Map),
-		ingressPodToProgMap:             new(sync.Map),
-		egressPodToProgMap:              new(sync.Map),
-		globalMaps:                      new(sync.Map),
-		ingressProgToPodsMap:            new(sync.Map),
-		egressProgToPodsMap:             new(sync.Map),
-		podNameToInterfaceCount:         new(sync.Map),
-		networkPolicyMode:               networkPolicyMode,
-		isMultiNICEnabled:               isMultiNICEnabled,
-		ingressInMemoryMap:              new(sync.Map),
-		egressInMemoryMap:               new(sync.Map),
-		clusterPolicyIngressInMemoryMap: new(sync.Map),
-		clusterPolicyEgressInMemoryMap:  new(sync.Map),
-		deletedPods:                     new(sync.Map),
+		policyEndpointeBPFContext:                    new(sync.Map),
+		ingressPodToProgMap:                          new(sync.Map),
+		egressPodToProgMap:                           new(sync.Map),
+		globalMaps:                                   new(sync.Map),
+		ingressProgToPodsMap:                         new(sync.Map),
+		egressProgToPodsMap:                          new(sync.Map),
+		podNameToInterfaceCount:                      new(sync.Map),
+		networkPolicyMode:                            networkPolicyMode,
+		isMultiNICEnabled:                            isMultiNICEnabled,
+		ingressInMemoryMap:                           new(sync.Map),
+		egressInMemoryMap:                            new(sync.Map),
+		ingressProgramEgressInMemoryMap:              new(sync.Map),
+		egressProgramIngressInMemoryMap:              new(sync.Map),
+		clusterPolicyIngressInMemoryMap:              new(sync.Map),
+		clusterPolicyEgressInMemoryMap:               new(sync.Map),
+		clusterPolicyIngressProgramEgressInMemoryMap: new(sync.Map),
+		clusterPolicyEgressProgramIngressInMemoryMap: new(sync.Map),
+		deletedPods:                                  new(sync.Map),
 	}
 	ingressBinary, egressBinary, eventsBinary,
 		cliBinary, hostMask := TC_INGRESS_BINARY, TC_EGRESS_BINARY, EVENTS_BINARY, EKS_CLI_BINARY, IPv4_HOST_MASK
@@ -278,7 +284,8 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 	if eventsBinaryChanged {
 		ingressUpdateRequired, egressUpdateRequired, eventsUpdateRequired = true, true, true
 	}
-	if reloadTCSharedMaps {
+	// Each program has copies of the other's maps, which only a reload of both fills.
+	if reloadTCSharedMaps || ingressUpdateRequired || egressUpdateRequired {
 		ingressUpdateRequired, egressUpdateRequired = true, true
 	}
 	log().Info("Probe validation Done")
@@ -487,6 +494,8 @@ type bpfClient struct {
 	interfaceNametoEgressPinPath map[string]string
 	// network policy mode
 	networkPolicyMode string
+	// per podIdentifier and pod-state key policy generation
+	podPolicyGenerations sync.Map
 	// multi nic enabled flag
 	isMultiNICEnabled bool
 	// maps pod namespaced name to interface count
@@ -498,10 +507,18 @@ type bpfClient struct {
 	ingressInMemoryMap *sync.Map
 	// This is in-memory map backed by egressBpfMap (key: podIdentifier, value: InMemoryBpfMap pointer)
 	egressInMemoryMap *sync.Map
+	// Mirrors egress policy rules into the ingress program's egress map for reverse-flow rechecks.
+	ingressProgramEgressInMemoryMap *sync.Map
+	// Mirrors ingress policy rules into the egress program's ingress map for reverse-flow rechecks.
+	egressProgramIngressInMemoryMap *sync.Map
 	// This is in-memory map backed by clusterPolicyIngressBpfMap (key: podIdentifier, value: InMemoryBpfMap pointer)
 	clusterPolicyIngressInMemoryMap *sync.Map
 	// This is in-memory map backed by clusterPolicyEgressBpfMap (key: podIdentifier, value: InMemoryBpfMap pointer)
 	clusterPolicyEgressInMemoryMap *sync.Map
+	// Mirrors cluster egress rules into the ingress program's cluster egress map.
+	clusterPolicyIngressProgramEgressInMemoryMap *sync.Map
+	// Mirrors cluster ingress rules into the egress program's cluster ingress map.
+	clusterPolicyEgressProgramIngressInMemoryMap *sync.Map
 	// This is in-memory map to track recently deleted pods (key: podNamespacedName, value: time added to map)
 	deletedPods *sync.Map
 }
@@ -800,9 +817,11 @@ func (l *bpfClient) ReAttachEbpfProbes() error {
 	// The ClusterNetworkPolicy tier is only ever POLICIES_APPLIED (a CNP applied) or DEFAULT_ALLOW (no CNP), it is never DEFAULT_DENY (even in strict mode).
 	// Thus: Seed the cluster-policy pod-state key with DEFAULT_ALLOW.
 	cpState := DEFAULT_ALLOW
+	recoveredPodIdentifiers := make(map[string]struct{})
 
 	for interfaceName, pinPath := range l.interfaceNametoIngressPinPath {
 		podIdentifier, _ := utils.GetPodIdentifierFromBPFPinPath(pinPath)
+		recoveredPodIdentifiers[podIdentifier] = struct{}{}
 		log().Infof("ReattachEbpfProbes attaching ingress for %s interface %s", podIdentifier, interfaceName)
 		_, loaded, err := l.attachIngressBPFProbe(interfaceName, podIdentifier)
 		if err != nil {
@@ -813,20 +832,12 @@ func (l *bpfClient) ReAttachEbpfProbes() error {
 				continue
 			}
 		}
-		log().Infof("Updating ingress_pod_state map for podIdentifier: %s, networkPolicyMode: %s", podIdentifier, l.networkPolicyMode)
-		err = l.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, state, true, false)
-		if err != nil {
-			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
-		}
-		err = l.UpdatePodStateEbpfMaps(podIdentifier, CLUSTER_POLICY_POD_STATE_MAP_KEY, cpState, true, false)
-		if err != nil {
-			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
-		}
 
 	}
 
 	for interfaceName, pinPath := range l.interfaceNametoEgressPinPath {
 		podIdentifier, _ := utils.GetPodIdentifierFromBPFPinPath(pinPath)
+		recoveredPodIdentifiers[podIdentifier] = struct{}{}
 		log().Infof("ReattachEbpfProbes attaching egress for %s interface %s", podIdentifier, interfaceName)
 		_, loaded, err := l.attachEgressBPFProbe(interfaceName, podIdentifier)
 		if err != nil {
@@ -837,15 +848,16 @@ func (l *bpfClient) ReAttachEbpfProbes() error {
 				continue
 			}
 		}
-
-		log().Infof("Updating egress_pod_state map for podIdentifier: %s, networkPolicyMode: %s", podIdentifier, l.networkPolicyMode)
-		err = l.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, state, false, true)
-		if err != nil {
+	}
+	for podIdentifier := range recoveredPodIdentifiers {
+		if !l.HasBPFContext(podIdentifier) {
+			continue
+		}
+		log().Infof("Updating recovered pod_state maps for podIdentifier: %s, networkPolicyMode: %s", podIdentifier, l.networkPolicyMode)
+		if err := l.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, state, state, true, true); err != nil {
 			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
 		}
-
-		err = l.UpdatePodStateEbpfMaps(podIdentifier, CLUSTER_POLICY_POD_STATE_MAP_KEY, cpState, false, true)
-		if err != nil {
+		if err := l.UpdatePodStateEbpfMaps(podIdentifier, CLUSTER_POLICY_POD_STATE_MAP_KEY, cpState, cpState, true, true); err != nil {
 			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
 		}
 	}
@@ -1158,9 +1170,16 @@ func (l *bpfClient) deleteBPFProbes(podIdentifier string) error {
 
 	l.ingressInMemoryMap.Delete(podIdentifier)
 	l.egressInMemoryMap.Delete(podIdentifier)
+	l.ingressProgramEgressInMemoryMap.Delete(podIdentifier)
+	l.egressProgramIngressInMemoryMap.Delete(podIdentifier)
 	l.clusterPolicyIngressInMemoryMap.Delete(podIdentifier)
 	l.clusterPolicyEgressInMemoryMap.Delete(podIdentifier)
+	l.clusterPolicyIngressProgramEgressInMemoryMap.Delete(podIdentifier)
+	l.clusterPolicyEgressProgramIngressInMemoryMap.Delete(podIdentifier)
 	l.policyEndpointeBPFContext.Delete(podIdentifier)
+	for _, key := range []int{POD_STATE_MAP_KEY, CLUSTER_POLICY_POD_STATE_MAP_KEY} {
+		l.podPolicyGenerations.Delete(podStateGenerationKey{podIdentifier: podIdentifier, key: key})
+	}
 	return nil
 }
 
@@ -1409,11 +1428,15 @@ func (l *bpfClient) unloadBPFProgram(podIdentifier string, direction string) {
 	if direction == "ingress" {
 		peBPFContext.ingressPgmInfo = goelf.BpfData{}
 		l.ingressInMemoryMap.Delete(podIdentifier)
+		l.ingressProgramEgressInMemoryMap.Delete(podIdentifier)
 		l.clusterPolicyIngressInMemoryMap.Delete(podIdentifier)
+		l.clusterPolicyIngressProgramEgressInMemoryMap.Delete(podIdentifier)
 	} else {
 		peBPFContext.egressPgmInfo = goelf.BpfData{}
 		l.egressInMemoryMap.Delete(podIdentifier)
+		l.egressProgramIngressInMemoryMap.Delete(podIdentifier)
 		l.clusterPolicyEgressInMemoryMap.Delete(podIdentifier)
+		l.clusterPolicyEgressProgramIngressInMemoryMap.Delete(podIdentifier)
 	}
 	if peBPFContext.ingressPgmInfo.Program.ProgFD == 0 && peBPFContext.egressPgmInfo.Program.ProgFD == 0 {
 		l.policyEndpointeBPFContext.Delete(podIdentifier)
@@ -1569,6 +1592,9 @@ func (l *bpfClient) UpdateEbpfMaps(podIdentifier string, ingressFirewallRules []
 		}
 	}
 	if egressProgInfo.Program.ProgFD != 0 {
+		ingressErr = errors.Join(ingressErr, refreshMirrorMapLocked(l.egressProgramIngressInMemoryMap, podIdentifier, egressProgInfo.Maps[utils.TC_INGRESS_MIRROR_MAP], ingressEntries, ingressComputeErr, "updateEbpfMap-egress-program-ingress"))
+	}
+	if egressProgInfo.Program.ProgFD != 0 {
 		egressProgFD := egressProgInfo.Program.ProgFD
 		mapToUpdate := egressProgInfo.Maps[utils.TC_EGRESS_MAP]
 
@@ -1590,6 +1616,9 @@ func (l *bpfClient) UpdateEbpfMaps(podIdentifier string, ingressFirewallRules []
 			log().Errorf("Egress Map update failed: %v", egressErr)
 			sdkAPIErr.WithLabelValues("updateEbpfMap-egress").Inc()
 		}
+	}
+	if ingressProgInfo.Program.ProgFD != 0 {
+		egressErr = errors.Join(egressErr, refreshMirrorMapLocked(l.ingressProgramEgressInMemoryMap, podIdentifier, ingressProgInfo.Maps[utils.TC_EGRESS_MIRROR_MAP], egressEntries, egressComputeErr, "updateEbpfMap-ingress-program-egress"))
 	}
 	return errors.Join(ingressErr, egressErr)
 }
@@ -1648,6 +1677,9 @@ func (l *bpfClient) UpdateClusterPolicyEbpfMaps(podIdentifier string, ingressFir
 		}
 	}
 	if egressProgInfo.Program.ProgFD != 0 {
+		ingressErr = errors.Join(ingressErr, refreshMirrorMapLocked(l.clusterPolicyEgressProgramIngressInMemoryMap, podIdentifier, egressProgInfo.Maps[utils.TC_CLUSTER_POLICY_INGRESS_MIRROR_MAP], ingressEntries, ingressComputeErr, "updateClusterPolicyEbpfMap-egress-program-ingress"))
+	}
+	if egressProgInfo.Program.ProgFD != 0 {
 		egressProgFD = egressProgInfo.Program.ProgFD
 		mapToUpdate := egressProgInfo.Maps[utils.TC_CLUSTER_POLICY_EGRESS_MAP]
 
@@ -1669,6 +1701,9 @@ func (l *bpfClient) UpdateClusterPolicyEbpfMaps(podIdentifier string, ingressFir
 			log().Errorf("Cluster Policy Egress Map update failed: %v", egressErr)
 			sdkAPIErr.WithLabelValues("updateClusterPolicyEbpfMap-egress").Inc()
 		}
+	}
+	if ingressProgInfo.Program.ProgFD != 0 {
+		egressErr = errors.Join(egressErr, refreshMirrorMapLocked(l.clusterPolicyIngressProgramEgressInMemoryMap, podIdentifier, ingressProgInfo.Maps[utils.TC_CLUSTER_POLICY_EGRESS_MIRROR_MAP], egressEntries, egressComputeErr, "updateClusterPolicyEbpfMap-ingress-program-egress"))
 	}
 	return errors.Join(ingressErr, egressErr)
 }
@@ -1694,26 +1729,80 @@ func (l *bpfClient) CreatePodStateEbpfEntryIfNotExists(podIdentifier string, key
 	ingressProgInfo := peBPFContext.ingressPgmInfo
 	egressProgInfo := peBPFContext.egressPgmInfo
 	podStateValue := pod_state{state: uint8(state)}
-	var ingressErr, egressErr error
+	var errs []error
 	// CreateMapEntry uses BPF_NOEXIST and the SDK swallows EEXIST as nil,
 	// so repeated calls are no-ops and this function stays idempotent.
 	if ingressProgInfo.Program.ProgFD != 0 {
-		mapToUpdate := ingressProgInfo.Maps[utils.TC_INGRESS_POD_STATE_MAP]
-		if err := mapToUpdate.CreateMapEntry(uintptr(unsafe.Pointer(&keyval)), uintptr(unsafe.Pointer(&podStateValue))); err != nil {
+		if err := writePodStateMapEntry(ingressProgInfo.Maps[utils.TC_INGRESS_POD_STATE_MAP], keyval, podStateValue, "ingress", true); err != nil {
 			log().Errorf("Ingress Pod State entry create failed: %v", err)
 			sdkAPIErr.WithLabelValues("createPodStateEntry-ingress").Inc()
-			ingressErr = fmt.Errorf("ingress pod state entry create: %w", err)
+			errs = append(errs, err)
+		}
+		if err := writePodStateMapEntry(ingressProgInfo.Maps[utils.TC_EGRESS_POD_STATE_MIRROR_MAP], keyval, podStateValue, "ingress program egress", true); err != nil {
+			log().Errorf("Ingress program Egress Pod State entry create failed: %v", err)
+			sdkAPIErr.WithLabelValues("createPodStateEntry-ingress-program-egress").Inc()
+			errs = append(errs, err)
 		}
 	}
 	if egressProgInfo.Program.ProgFD != 0 {
-		mapToUpdate := egressProgInfo.Maps[utils.TC_EGRESS_POD_STATE_MAP]
-		if err := mapToUpdate.CreateMapEntry(uintptr(unsafe.Pointer(&keyval)), uintptr(unsafe.Pointer(&podStateValue))); err != nil {
+		if err := writePodStateMapEntry(egressProgInfo.Maps[utils.TC_EGRESS_POD_STATE_MAP], keyval, podStateValue, "egress", true); err != nil {
 			log().Errorf("Egress Pod State entry create failed: %v", err)
 			sdkAPIErr.WithLabelValues("createPodStateEntry-egress").Inc()
-			egressErr = fmt.Errorf("egress pod state entry create: %w", err)
+			errs = append(errs, err)
+		}
+		if err := writePodStateMapEntry(egressProgInfo.Maps[utils.TC_INGRESS_POD_STATE_MIRROR_MAP], keyval, podStateValue, "egress program ingress", true); err != nil {
+			log().Errorf("Egress program Ingress Pod State entry create failed: %v", err)
+			sdkAPIErr.WithLabelValues("createPodStateEntry-egress-program-ingress").Inc()
+			errs = append(errs, err)
 		}
 	}
-	return errors.Join(ingressErr, egressErr)
+	return errors.Join(errs...)
+}
+
+type podStateGenerationKey struct {
+	podIdentifier string
+	key           int
+}
+
+func readPodStateGeneration(mapToRead goebpfmaps.BpfMap, keyval uint32) (uint32, bool) {
+	var current pod_state
+	if err := mapToRead.GetMapEntry(uintptr(unsafe.Pointer(&keyval)), uintptr(unsafe.Pointer(&current))); err != nil {
+		return 0, false
+	}
+	return current.generation, true
+}
+
+var writePodStateMapEntry = func(mapToUpdate goebpfmaps.BpfMap, keyval uint32, value pod_state, label string, createOnly bool) error {
+	if mapToUpdate.MapFD == 0 {
+		return nil
+	}
+	if createOnly {
+		if err := mapToUpdate.CreateMapEntry(uintptr(unsafe.Pointer(&keyval)), uintptr(unsafe.Pointer(&value))); err != nil {
+			return fmt.Errorf("%s pod state entry create: %w", label, err)
+		}
+		return nil
+	}
+	if err := mapToUpdate.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&keyval)), uintptr(unsafe.Pointer(&value)), 0); err != nil {
+		return fmt.Errorf("%s pod state map write: %w", label, err)
+	}
+	return nil
+}
+
+// nextPodStateGeneration returns a generation no conntrack entry of the pod can
+// carry yet. Entries can outlive the pod_state maps, so with no generation to
+// continue from it starts at the current time, past any an earlier agent used.
+func (l *bpfClient) nextPodStateGeneration(podIdentifier string, key int, currentMapGeneration uint32) uint32 {
+	genKey := podStateGenerationKey{podIdentifier: podIdentifier, key: key}
+	generation := currentMapGeneration
+	if stored, ok := l.podPolicyGenerations.Load(genKey); ok {
+		generation = max(generation, stored.(uint32))
+	}
+	if generation == 0 {
+		generation = uint32(time.Now().Unix())
+	}
+	generation++
+	l.podPolicyGenerations.Store(genKey, generation)
+	return generation
 }
 
 // UpdatePodStateEbpfMaps writes the pod-state value (DEFAULT_ALLOW,
@@ -1721,13 +1810,10 @@ func (l *bpfClient) CreatePodStateEbpfEntryIfNotExists(podIdentifier string, key
 // TC_INGRESS_POD_STATE_MAP and/or TC_EGRESS_POD_STATE_MAP, gated by the
 // updateIngress and updateEgress flags. Ingress and egress are attempted
 // independently and any errors are returned joined.
-func (l *bpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, state int, updateIngress bool, updateEgress bool) error {
+func (l *bpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, ingressState int, egressState int, updateIngress bool, updateEgress bool) error {
 	l.podIdentifierLocks.Lock(podIdentifier)
 	defer l.podIdentifierLocks.Unlock(podIdentifier)
 
-	var ingressProgFD, egressProgFD int
-	var mapToUpdate goebpfmaps.BpfMap
-	var ingressErr, egressErr error
 	keyval := uint32(key)
 	value, ok := l.policyEndpointeBPFContext.Load(podIdentifier)
 	if !ok {
@@ -1741,36 +1827,48 @@ func (l *bpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, state 
 	}
 	ingressProgInfo := peBPFContext.ingressPgmInfo
 	egressProgInfo := peBPFContext.egressPgmInfo
-	podStateValue := pod_state{state: uint8(state)}
-
-	if updateIngress && ingressProgInfo.Program.ProgFD != 0 {
-		ingressProgFD = ingressProgInfo.Program.ProgFD
-		mapToUpdate = ingressProgInfo.Maps[utils.TC_INGRESS_POD_STATE_MAP]
-		log().Infof("Pod has an Ingress hook attached. Update the corresponding map progFD: %d, mapName: %s, key: %d, value: %d", ingressProgFD, utils.TC_INGRESS_POD_STATE_MAP, keyval, podStateValue.state)
-		start := time.Now()
-		ingressErr = mapToUpdate.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&keyval)), uintptr(unsafe.Pointer(&podStateValue)), 0)
-		sdkAPILatency.WithLabelValues("updateEbpfMap-ingress-podstate", fmt.Sprint(ingressErr != nil)).Observe(msSince(start))
-		if ingressErr != nil {
-			log().Errorf("Ingress Pod State Map update failed: %v", ingressErr)
-			sdkAPIErr.WithLabelValues("updateEbpfMap-ingress-podstate").Inc()
-			ingressErr = fmt.Errorf("ingress pod state map write: %w", ingressErr)
+	// The copies are written even if the other direction's program isn't loaded:
+	// one from an earlier agent may still be attached.
+	writes := []struct {
+		prog    goelf.BpfData
+		mapName string
+		state   int
+		update  bool
+		label   string
+	}{
+		{ingressProgInfo, utils.TC_INGRESS_POD_STATE_MAP, ingressState, updateIngress, "ingress"},
+		{egressProgInfo, utils.TC_INGRESS_POD_STATE_MIRROR_MAP, ingressState, updateIngress, "egress-program-ingress"},
+		{egressProgInfo, utils.TC_EGRESS_POD_STATE_MAP, egressState, updateEgress, "egress"},
+		{ingressProgInfo, utils.TC_EGRESS_POD_STATE_MIRROR_MAP, egressState, updateEgress, "ingress-program-egress"},
+	}
+	var currentMapGeneration uint32
+	for _, w := range writes {
+		if w.prog.Program.ProgFD == 0 {
+			continue
+		}
+		if current, ok := readPodStateGeneration(w.prog.Maps[w.mapName], keyval); ok {
+			currentMapGeneration = max(currentMapGeneration, current)
 		}
 	}
-	if updateEgress && egressProgInfo.Program.ProgFD != 0 {
-		egressProgFD = egressProgInfo.Program.ProgFD
-		mapToUpdate = egressProgInfo.Maps[utils.TC_EGRESS_POD_STATE_MAP]
+	generation := l.nextPodStateGeneration(podIdentifier, key, currentMapGeneration)
 
-		log().Infof("Pod has an Egress hook attached. Update the corresponding map progFD: %d, mapName: %s, key: %d, value: %d", egressProgFD, utils.TC_EGRESS_POD_STATE_MAP, keyval, podStateValue.state)
+	var errs []error
+	for _, w := range writes {
+		if !w.update || w.prog.Program.ProgFD == 0 {
+			continue
+		}
+		log().Infof("Updating pod state map progFD: %d, mapName: %s, key: %d, value: %d, generation: %d", w.prog.Program.ProgFD, w.mapName, keyval, w.state, generation)
+		metric := "updateEbpfMap-" + w.label + "-podstate"
 		start := time.Now()
-		egressErr = mapToUpdate.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&keyval)), uintptr(unsafe.Pointer(&podStateValue)), 0)
-		sdkAPILatency.WithLabelValues("updateEbpfMap-egress-podstate", fmt.Sprint(egressErr != nil)).Observe(msSince(start))
-		if egressErr != nil {
-			log().Errorf("Egress Map update failed: %v", egressErr)
-			sdkAPIErr.WithLabelValues("updateEbpfMap-egress-podstate").Inc()
-			egressErr = fmt.Errorf("egress pod state map write: %w", egressErr)
+		err := writePodStateMapEntry(w.prog.Maps[w.mapName], keyval, pod_state{state: uint8(w.state), generation: generation}, w.label, false)
+		sdkAPILatency.WithLabelValues(metric, fmt.Sprint(err != nil)).Observe(msSince(start))
+		if err != nil {
+			log().Errorf("%s failed: %v", metric, err)
+			sdkAPIErr.WithLabelValues(metric).Inc()
+			errs = append(errs, err)
 		}
 	}
-	return errors.Join(ingressErr, egressErr)
+	return errors.Join(errs...)
 }
 
 func (l *bpfClient) isEBPFProbeAttached(podName string, podNamespace string) (bool, bool) {
@@ -1861,6 +1959,26 @@ func shadowMapForLocked(cache *sync.Map, podIdentifier string, bpfMap goebpfmaps
 	}
 	cache.Store(podIdentifier, inMemMap)
 	return inMemMap, nil
+}
+
+// refreshMirrorMapLocked writes one direction's rules to the copy of its map that
+// the other direction's program reads. Callers must hold the identifier lock.
+func refreshMirrorMapLocked(cache *sync.Map, podIdentifier string, mirror goebpfmaps.BpfMap, entries map[string][]byte, computeErr error, metric string) error {
+	if mirror.MapFD == 0 {
+		return nil
+	}
+	inMemMap, err := shadowMapForLocked(cache, podIdentifier, mirror)
+	if err == nil {
+		start := time.Now()
+		err = refreshShadowMap(entries, computeErr, inMemMap)
+		sdkAPILatency.WithLabelValues(metric, fmt.Sprint(err != nil)).Observe(msSince(start))
+	}
+	if err != nil {
+		log().Errorf("%s failed: %v", metric, err)
+		sdkAPIErr.WithLabelValues(metric).Inc()
+		return fmt.Errorf("%s: %w", metric, err)
+	}
+	return nil
 }
 
 // refreshShadowMap writes precomputed map entries through inMemMap, or returns

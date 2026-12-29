@@ -31,9 +31,13 @@ import (
 // tcVerdict values (TC_ACT_* in include/uapi/linux/pkt_cls.h), as the
 // programs return them.
 const (
-	tcActOK       = 0
-	tcActShot     = 2
-	tcActRedirect = 7
+	tcActOK        = 0
+	tcActShot      = 2
+	tcActRedirect  = 7
+	ctOwnerIngress = 1
+	ctOwnerEgress  = 2
+	ctVerdictDeny  = 0
+	ctVerdictAllow = 1
 )
 
 // testPinPrefix keeps the test's pins apart from an agent's on the same node.
@@ -131,8 +135,9 @@ type family struct {
 // loadedFamily holds one address family's programs and the maps the tests
 // read or write.
 type loadedFamily struct {
-	ingressFD, egressFD                                                                  int
-	config, pending, conntrack, events, ingress, egress, ingressPodState, egressPodState goebpfmaps.BpfMap
+	ingressFD, egressFD                                                                                    int
+	config, pending, conntrack, events, ingress, egress, ingressPodState, egressPodState                   goebpfmaps.BpfMap
+	ingressProgramEgress, egressProgramIngress, ingressProgramEgressPodState, egressProgramIngressPodState goebpfmaps.BpfMap
 }
 
 // loadFamily loads the events and shared binaries, then ingressBinary and the
@@ -164,23 +169,35 @@ func loadFamily(t *testing.T, dir string, fam family, ingressBinary string) load
 	}
 	_, globalMaps := load(fam.eventsBinary, "EVENTS")
 	_, sharedMaps := load(TC_SHARED_BINARY, "SHARED")
-	ingressFD, ingressMaps := load(ingressBinary, "INGRESS")
-	egressFD, egressMaps := load(fam.egressBinary, "EGRESS")
+	ingressFD, ingressMaps := load(ingressBinary, "POD")
+	egressFD, egressMaps := load(fam.egressBinary, "POD")
 	// No policy applies to the pod, and its namespace denies by default, so
 	// every new connection to or from it is denied.
-	for _, stateMap := range []goebpfmaps.BpfMap{ingressMaps[utils.TC_INGRESS_POD_STATE_MAP], egressMaps[utils.TC_EGRESS_POD_STATE_MAP]} {
+	for _, stateMap := range []goebpfmaps.BpfMap{
+		ingressMaps[utils.TC_INGRESS_POD_STATE_MAP],
+		ingressMaps[utils.TC_EGRESS_POD_STATE_MIRROR_MAP],
+		egressMaps[utils.TC_INGRESS_POD_STATE_MIRROR_MAP],
+		egressMaps[utils.TC_EGRESS_POD_STATE_MAP],
+	} {
 		writePodState(t, stateMap, POD_STATE_MAP_KEY, DEFAULT_DENY)
 		writePodState(t, stateMap, CLUSTER_POLICY_POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 	}
 	return loadedFamily{ingressFD: ingressFD, egressFD: egressFD,
 		config: sharedMaps[TC_CONFIG_MAP], pending: sharedMaps[TCP_RESET_PENDING_MAP],
-		conntrack: globalMaps[AWS_CONNTRACK_MAP], events: globalMaps[AWS_EVENTS_MAP], ingress: ingressMaps[utils.TC_INGRESS_MAP], egress: egressMaps[utils.TC_EGRESS_MAP], ingressPodState: ingressMaps[utils.TC_INGRESS_POD_STATE_MAP],
-		egressPodState: egressMaps[utils.TC_EGRESS_POD_STATE_MAP]}
+		conntrack: globalMaps[AWS_CONNTRACK_MAP], events: globalMaps[AWS_EVENTS_MAP], ingress: ingressMaps[utils.TC_INGRESS_MAP], egress: egressMaps[utils.TC_EGRESS_MAP],
+		ingressPodState: ingressMaps[utils.TC_INGRESS_POD_STATE_MAP], egressPodState: egressMaps[utils.TC_EGRESS_POD_STATE_MAP],
+		ingressProgramEgress: ingressMaps[utils.TC_EGRESS_MIRROR_MAP], egressProgramIngress: egressMaps[utils.TC_INGRESS_MIRROR_MAP],
+		ingressProgramEgressPodState: ingressMaps[utils.TC_EGRESS_POD_STATE_MIRROR_MAP], egressProgramIngressPodState: egressMaps[utils.TC_INGRESS_POD_STATE_MIRROR_MAP]}
 }
 
 func writePodState(t *testing.T, stateMap goebpfmaps.BpfMap, key, state int) {
 	t.Helper()
-	k, value := uint32(key), pod_state{state: uint8(state)}
+	writePodStateGeneration(t, stateMap, key, state, 0)
+}
+
+func writePodStateGeneration(t *testing.T, stateMap goebpfmaps.BpfMap, key, state int, generation uint32) {
+	t.Helper()
+	k, value := uint32(key), pod_state{state: uint8(state), generation: generation}
 	require.NoError(t, stateMap.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&k)), uintptr(unsafe.Pointer(&value)), 0))
 }
 
@@ -318,7 +335,6 @@ func assertAnsweredWithReset(t *testing.T, progs loadedFamily, syn tcpSegment) (
 	assert.Equal(t, byte(tcpFlagRst|tcpFlagAck), tcp[13], "flags")
 	assert.Zero(t, tcpChecksum(src, dst, tcp), "TCP checksum")
 
-	assert.Zero(t, countEntries(t, progs.conntrack), "no flow for the denied SYN: a stale one is removed")
 	pending, err := progs.pending.GetAllMapKeys()
 	require.NoError(t, err)
 	if assert.Len(t, pending, 1, "RST recorded for the egress program") {
@@ -332,7 +348,6 @@ func assertAnsweredWithReset(t *testing.T, progs loadedFamily, syn tcpSegment) (
 	verdict, _ = testRun(t, progs.egressFD, frame)
 	assert.Equal(t, uint32(tcActOK), verdict, "egress passes the RST")
 	assert.Zero(t, countEntries(t, progs.pending), "egress consumed the entry")
-	assert.Zero(t, countEntries(t, progs.conntrack), "no flow recorded")
 
 	verdict, _ = testRun(t, progs.egressFD, frame)
 	assert.Equal(t, uint32(tcActShot), verdict, "a second identical RST is the pod's own and is denied")
@@ -357,6 +372,17 @@ func countEntries(t *testing.T, m goebpfmaps.BpfMap) int {
 	keys, err := m.GetAllMapKeys()
 	require.NoError(t, err)
 	return len(keys)
+}
+
+func onlyConntrackValue(t *testing.T, m goebpfmaps.BpfMap) utils.ConntrackVal {
+	t.Helper()
+	keys, err := m.GetAllMapKeys()
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	key := []byte(keys[0])
+	var value utils.ConntrackVal
+	require.NoError(t, m.GetMapEntry(uintptr(unsafe.Pointer(&key[0])), uintptr(unsafe.Pointer(&value))))
+	return value
 }
 
 func TestTCPResetOnDenyKernel(t *testing.T) {
@@ -390,6 +416,7 @@ func TestTCPResetOnDenyKernel(t *testing.T) {
 				var ifindex uint32
 				t.Run("flag on: denied SYN answered with RST", func(t *testing.T) {
 					ifindex = assertAnsweredWithReset(t, progs, syn)
+					assert.Zero(t, countEntries(t, progs.conntrack), "new denied SYN records no flow")
 				})
 				t.Run("flag on: SYN on a flow the policy no longer allows answered with RST", func(t *testing.T) {
 					// The ingress program has a second deny path: a SYN on a
@@ -399,16 +426,18 @@ func TestTCPResetOnDenyKernel(t *testing.T) {
 					// one takes that path.
 					recordStaleFlow(t, progs.conntrack, syn, ifindex)
 					assertAnsweredWithReset(t, progs, syn)
+					assert.Equal(t, 1, countEntries(t, progs.conntrack), "stale denied SYN leaves a denied sentinel")
 				})
 				t.Run("a RST that misses its pending entry records no flow with the flag on, as before with it off", func(t *testing.T) {
+					clearMap(t, progs.conntrack)
 					// Two SYNs on one tuple, denied before the first RST reaches
 					// egress, leave one pending entry for two RSTs. With the
 					// pod's egress allowing everything, the second RST is
 					// evaluated as the pod's own and allowed. If it recorded a
 					// flow, the client's packets on that tuple would match it as
 					// replies and skip ingress policy.
-					writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
-					defer writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, DEFAULT_DENY)
+					writeEgressPodState(t, progs, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
+					defer writeEgressPodState(t, progs, POD_STATE_MAP_KEY, DEFAULT_DENY)
 					_, first := testRun(t, progs.ingressFD, syn.packet())
 					_, second := testRun(t, progs.ingressFD, syn.packet())
 					for _, rst := range [][]byte{first, second} {
@@ -453,7 +482,7 @@ func TestTCPResetOnDenyKernel(t *testing.T) {
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						require.NoError(t, writeTCConfig(progs.config, tc.flagOn, POLICY_EVENT_SCOPE_ALL))
-						writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, tc.podState)
+						writeIngressPodState(t, progs, POD_STATE_MAP_KEY, tc.podState)
 						segment := syn
 						segment.flags = tc.flags
 						verdict, out := testRun(t, progs.ingressFD, segment.packet())
@@ -475,7 +504,7 @@ const staleFlowState = 0xff
 // program would have when it allowed it, but with staleFlowState.
 func recordStaleFlow(t *testing.T, conntrack goebpfmaps.BpfMap, syn tcpSegment, ifindex uint32) {
 	t.Helper()
-	value := utils.ConntrackVal{Value: staleFlowState}
+	value := utils.ConntrackVal{Value: staleFlowState, OwnerDirection: ctOwnerIngress, Verdict: ctVerdictAllow}
 	src, dst := syn.src.Addr(), syn.dst.Addr()
 	if src.Is4() {
 		// The programs store IPv4 addresses as the raw network-order bytes
@@ -514,7 +543,7 @@ func TestReplyToEgressAllowedFlowPassesIngressDenyKernel(t *testing.T) {
 			// The pod's ingress is denied by default and its egress allowed,
 			// as with an ingress-only policy. fam.client is the peer.
 			progs := loadFamily(t, dir, fam, fam.ingressBinaries[0])
-			writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
+			writeEgressPodState(t, progs, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 
 			syn := tcpSegment{src: fam.pod, dst: fam.client, seq: 1, flags: tcpFlagSyn}
 			verdict, _ := testRun(t, progs.egressFD, syn.packet())
@@ -551,8 +580,8 @@ func TestNewSYNOnReversedFlowIsEvaluatedKernel(t *testing.T) {
 	}
 	load := func(t *testing.T, fam family, ingressBinary string) loadedFamily {
 		progs := loadFamily(t, dir, fam, ingressBinary)
-		writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
-		writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+		writeIngressPodState(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+		writeEgressPodState(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED)
 		return progs
 	}
 	for _, fam := range families {
@@ -560,7 +589,7 @@ func TestNewSYNOnReversedFlowIsEvaluatedKernel(t *testing.T) {
 			// An ingress policy allows the peer to the victim's port, and the
 			// victim's egress denies everything.
 			progs := load(t, fam, fam.ingressBinaries[0])
-			allowTCPPort(t, progs.ingress, fam.client.Addr(), serverPort)
+			allowIngressTCPPort(t, progs, fam.client.Addr(), serverPort)
 			peer := netip.AddrPortFrom(fam.client.Addr(), ephemeralPort)
 			victim := netip.AddrPortFrom(fam.pod.Addr(), serverPort)
 
@@ -587,7 +616,7 @@ func TestNewSYNOnReversedFlowIsEvaluatedKernel(t *testing.T) {
 			}
 			assertRepliesPass(t, progs.egressFD, reply, "the victim's egress deny after the denied SYNs")
 
-			allowTCPPort(t, progs.egress, fam.client.Addr(), ephemeralPort)
+			allowEgressTCPPort(t, progs, fam.client.Addr(), ephemeralPort)
 			verdict, _ = testRun(t, progs.egressFD, tcpSegment{src: victim, dst: peer, seq: 300, flags: tcpFlagSyn}.packet())
 			assert.Equal(t, uint32(tcActOK), verdict, "a new SYN the victim's egress allows passes")
 		})
@@ -602,7 +631,7 @@ func TestNewSYNOnReversedFlowIsEvaluatedKernel(t *testing.T) {
 				// The mirror: the victim's egress policy allows it to the peer's
 				// port, and its ingress denies everything.
 				progs := load(t, fam, ingressBinary)
-				allowTCPPort(t, progs.egress, fam.client.Addr(), serverPort)
+				allowEgressTCPPort(t, progs, fam.client.Addr(), serverPort)
 				peer := netip.AddrPortFrom(fam.client.Addr(), serverPort)
 				victim := netip.AddrPortFrom(fam.pod.Addr(), ephemeralPort)
 
@@ -634,11 +663,290 @@ func TestNewSYNOnReversedFlowIsEvaluatedKernel(t *testing.T) {
 				}
 				assertRepliesPass(t, progs.ingressFD, reply, "the victim's ingress deny after the denied SYNs")
 
-				allowTCPPort(t, progs.ingress, fam.client.Addr(), ephemeralPort)
+				allowIngressTCPPort(t, progs, fam.client.Addr(), ephemeralPort)
 				verdict, _ = testRun(t, progs.ingressFD, syn.packet())
 				assert.Equal(t, uint32(tcActOK), verdict, "a new SYN the victim's ingress allows passes")
 			})
 		}
+	}
+}
+
+// TestConntrackPolicyGenerationKernel checks that a conntrack entry created
+// under an older pod policy generation never admits packets after policy has
+// changed without evaluating the current maps. A still-allowed flow refreshes
+// the conntrack entry under the new generation; a removed rule drops the packet.
+func TestConntrackPolicyGenerationKernel(t *testing.T) {
+	dir, _ := requireBPFKernelTests(t)
+	families := []family{
+		{"v4", netip.MustParseAddrPort("10.0.0.1:443"), netip.MustParseAddrPort("10.0.1.2:40000"),
+			EVENTS_BINARY, TC_EGRESS_BINARY, []string{TC_INGRESS_BINARY}},
+		{"v6", netip.MustParseAddrPort("[fd00::1]:443"), netip.MustParseAddrPort("[fd00:1::2]:40000"),
+			EVENTS_V6_BINARY, TC_V6_EGRESS_BINARY, []string{TC_V6_INGRESS_BINARY}},
+	}
+
+	loadPoliciesApplied := func(t *testing.T, fam family) loadedFamily {
+		t.Helper()
+		progs := loadFamily(t, dir, fam, fam.ingressBinaries[0])
+		for _, stateMap := range []goebpfmaps.BpfMap{
+			progs.ingressPodState, progs.egressProgramIngressPodState,
+			progs.egressPodState, progs.ingressProgramEgressPodState,
+		} {
+			writePodStateGeneration(t, stateMap, POD_STATE_MAP_KEY, POLICIES_APPLIED, 1)
+			writePodStateGeneration(t, stateMap, CLUSTER_POLICY_POD_STATE_MAP_KEY, DEFAULT_ALLOW, 1)
+		}
+		return progs
+	}
+	clearIngress := func(t *testing.T, progs loadedFamily) {
+		t.Helper()
+		clearMap(t, progs.ingress)
+		clearMap(t, progs.egressProgramIngress)
+	}
+	clearEgress := func(t *testing.T, progs loadedFamily) {
+		t.Helper()
+		clearMap(t, progs.egress)
+		clearMap(t, progs.ingressProgramEgress)
+	}
+
+	for _, fam := range families {
+		t.Run(fam.name+"/egress/still allowed refreshes generation", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			allowEgressTCPPort(t, progs, fam.client.Addr(), int32(fam.client.Port()))
+			syn := tcpSegment{src: fam.pod, dst: fam.client, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.egressFD, syn.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "egress allows the first SYN")
+			require.Equal(t, 1, countEntries(t, progs.conntrack), "egress recorded the flow")
+
+			writeEgressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			ack := syn
+			ack.seq, ack.flags = 2, tcpFlagAck
+			verdict, _ = testRun(t, progs.egressFD, ack.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "still-allowed flow passes after re-evaluation")
+			assert.Equal(t, 1, countEntries(t, progs.conntrack), "flow refreshed under the new generation")
+		})
+
+		t.Run(fam.name+"/egress/removed rule drops same direction", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			allowEgressTCPPort(t, progs, fam.client.Addr(), int32(fam.client.Port()))
+			syn := tcpSegment{src: fam.pod, dst: fam.client, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.egressFD, syn.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "egress allows the first SYN")
+			require.Equal(t, 1, countEntries(t, progs.conntrack), "egress recorded the flow")
+
+			clearEgress(t, progs)
+			writeEgressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			ack := syn
+			ack.seq, ack.flags = 2, tcpFlagAck
+			verdict, _ = testRun(t, progs.egressFD, ack.packet())
+			assert.Equal(t, uint32(tcActShot), verdict, "same-direction packet is denied after the rule is removed")
+			assert.Equal(t, 1, countEntries(t, progs.conntrack), "denied sentinel stays to block reverse recreation")
+		})
+
+		t.Run(fam.name+"/ingress/still allowed refreshes generation", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			allowIngressTCPPort(t, progs, fam.client.Addr(), int32(fam.pod.Port()))
+			syn := tcpSegment{src: fam.client, dst: fam.pod, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.ingressFD, syn.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "ingress allows the first SYN")
+			require.Equal(t, 1, countEntries(t, progs.conntrack), "ingress recorded the flow")
+
+			writeIngressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			ack := syn
+			ack.seq, ack.flags = 2, tcpFlagAck
+			verdict, _ = testRun(t, progs.ingressFD, ack.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "still-allowed flow passes after re-evaluation")
+			assert.Equal(t, 1, countEntries(t, progs.conntrack), "flow refreshed under the new generation")
+		})
+
+		t.Run(fam.name+"/ingress/removed rule drops same direction", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			allowIngressTCPPort(t, progs, fam.client.Addr(), int32(fam.pod.Port()))
+			syn := tcpSegment{src: fam.client, dst: fam.pod, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.ingressFD, syn.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "ingress allows the first SYN")
+			require.Equal(t, 1, countEntries(t, progs.conntrack), "ingress recorded the flow")
+
+			clearIngress(t, progs)
+			writeIngressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			ack := syn
+			ack.seq, ack.flags = 2, tcpFlagAck
+			verdict, _ = testRun(t, progs.ingressFD, ack.packet())
+			assert.Equal(t, uint32(tcActShot), verdict, "same-direction packet is denied after the rule is removed")
+			assert.Equal(t, 1, countEntries(t, progs.conntrack), "denied sentinel stays to block reverse recreation")
+		})
+
+		t.Run(fam.name+"/reverse/egress opener keeps allowed idle replies", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			allowEgressTCPPort(t, progs, fam.client.Addr(), int32(fam.client.Port()))
+			outbound := tcpSegment{src: fam.pod, dst: fam.client, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.egressFD, outbound.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "egress allows and records the flow")
+			require.Equal(t, 1, countEntries(t, progs.conntrack), "egress recorded the flow")
+
+			reply := tcpSegment{src: fam.client, dst: fam.pod, seq: 100, flags: tcpFlagAck}
+			verdict, _ = testRun(t, progs.ingressFD, reply.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "reply passes while generations match")
+
+			writeIngressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			verdict, _ = testRun(t, progs.ingressFD, reply.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "ingress reconcile does not break the egress-opened flow")
+
+			writeEgressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			verdict, _ = testRun(t, progs.ingressFD, reply.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "reply rechecks the opener egress rules and still passes")
+			assert.Equal(t, 1, countEntries(t, progs.conntrack), "egress-opened flow remains tracked")
+		})
+
+		t.Run(fam.name+"/reverse/ingress opener keeps allowed idle replies", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			allowIngressTCPPort(t, progs, fam.client.Addr(), int32(fam.pod.Port()))
+			inbound := tcpSegment{src: fam.client, dst: fam.pod, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.ingressFD, inbound.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "ingress allows and records the flow")
+			require.Equal(t, 1, countEntries(t, progs.conntrack), "ingress recorded the flow")
+
+			reply := tcpSegment{src: fam.pod, dst: fam.client, seq: 100, flags: tcpFlagAck}
+			verdict, _ = testRun(t, progs.egressFD, reply.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "reply passes while generations match")
+
+			writeEgressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			verdict, _ = testRun(t, progs.egressFD, reply.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "egress reconcile does not break the ingress-opened flow")
+
+			writeIngressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			verdict, _ = testRun(t, progs.egressFD, reply.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "reply rechecks the opener ingress rules and still passes")
+			assert.Equal(t, 1, countEntries(t, progs.conntrack), "ingress-opened flow remains tracked")
+		})
+
+		t.Run(fam.name+"/reverse/removed egress rule cannot be reopened by peer", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			writeIngressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, DEFAULT_ALLOW, 1)
+			allowEgressTCPPort(t, progs, fam.client.Addr(), int32(fam.client.Port()))
+			outbound := tcpSegment{src: fam.pod, dst: fam.client, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.egressFD, outbound.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "egress allows and records the flow")
+
+			clearEgress(t, progs)
+			writeEgressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			outbound.seq, outbound.flags = 2, tcpFlagAck
+			verdict, _ = testRun(t, progs.egressFD, outbound.packet())
+			require.Equal(t, uint32(tcActShot), verdict, "egress rule removal denies the opener side")
+
+			peerData := tcpSegment{src: fam.client, dst: fam.pod, seq: 100, flags: tcpFlagAck}
+			verdict, _ = testRun(t, progs.ingressFD, peerData.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "peer traffic follows ingress allow-all")
+			assert.Equal(t, 1, countEntries(t, progs.conntrack), "peer traffic records no flow over the denied egress sentinel")
+			verdict, _ = testRun(t, progs.egressFD, outbound.packet())
+			assert.Equal(t, uint32(tcActShot), verdict, "egress remains denied after the peer sends")
+			assert.Equal(t, 1, countEntries(t, progs.conntrack), "denied sentinel remains the only entry")
+		})
+
+		t.Run(fam.name+"/reverse/restored egress rule lets the peer's packets through first", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			allowEgressTCPPort(t, progs, fam.client.Addr(), int32(fam.client.Port()))
+			outbound := tcpSegment{src: fam.pod, dst: fam.client, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.egressFD, outbound.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "egress allows and records the flow")
+
+			clearEgress(t, progs)
+			writeEgressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			reply := tcpSegment{src: fam.client, dst: fam.pod, seq: 100, flags: tcpFlagAck}
+			verdict, _ = testRun(t, progs.ingressFD, reply.packet())
+			require.Equal(t, uint32(tcActShot), verdict, "the reply is denied once the rule is gone")
+
+			allowEgressTCPPort(t, progs, fam.client.Addr(), int32(fam.client.Port()))
+			writeEgressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 3)
+			verdict, _ = testRun(t, progs.ingressFD, reply.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "the reply passes again without waiting for the pod to send")
+		})
+
+		t.Run(fam.name+"/reverse/removed ingress rule cannot be reopened by pod", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			writeEgressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, DEFAULT_ALLOW, 1)
+			allowIngressTCPPort(t, progs, fam.client.Addr(), int32(fam.pod.Port()))
+			inbound := tcpSegment{src: fam.client, dst: fam.pod, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.ingressFD, inbound.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "ingress allows and records the flow")
+
+			clearIngress(t, progs)
+			writeIngressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			inbound.seq, inbound.flags = 2, tcpFlagAck
+			verdict, _ = testRun(t, progs.ingressFD, inbound.packet())
+			require.Equal(t, uint32(tcActShot), verdict, "ingress rule removal denies the opener side")
+
+			podData := tcpSegment{src: fam.pod, dst: fam.client, seq: 100, flags: tcpFlagAck}
+			verdict, _ = testRun(t, progs.egressFD, podData.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "pod traffic follows egress allow-all")
+			assert.Equal(t, 1, countEntries(t, progs.conntrack), "pod traffic records no flow over the denied ingress sentinel")
+			verdict, _ = testRun(t, progs.ingressFD, inbound.packet())
+			assert.Equal(t, uint32(tcActShot), verdict, "ingress remains denied after the pod sends")
+			assert.Equal(t, 1, countEntries(t, progs.conntrack), "denied sentinel remains the only entry")
+		})
+
+		t.Run(fam.name+"/reverse/removed ingress rule does not block allowed UDP from pod", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			writeEgressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, DEFAULT_ALLOW, 1)
+			const gossipPort = 7946
+			allowIngressUDPPort(t, progs, fam.client.Addr(), gossipPort)
+			peer := netip.AddrPortFrom(fam.client.Addr(), gossipPort)
+			pod := netip.AddrPortFrom(fam.pod.Addr(), gossipPort)
+
+			inbound := tcpSegment{src: peer, dst: pod, seq: 1}
+			verdict, _ := testRun(t, progs.ingressFD, asUDP(inbound.packet()))
+			require.Equal(t, uint32(tcActOK), verdict, "ingress allows and records the UDP flow")
+
+			clearIngress(t, progs)
+			writeIngressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			verdict, _ = testRun(t, progs.ingressFD, asUDP(inbound.packet()))
+			require.Equal(t, uint32(tcActShot), verdict, "ingress rule removal denies the peer's UDP")
+			denied := onlyConntrackValue(t, progs.conntrack)
+			require.Equal(t, uint8(ctOwnerIngress), denied.OwnerDirection)
+			require.Equal(t, uint8(ctVerdictDeny), denied.Verdict)
+
+			outbound := tcpSegment{src: pod, dst: peer, seq: 100}
+			verdict, _ = testRun(t, progs.egressFD, asUDP(outbound.packet()))
+			assert.Equal(t, uint32(tcActOK), verdict, "pod UDP uses egress allow-all despite the denied ingress sentinel")
+			after := onlyConntrackValue(t, progs.conntrack)
+			assert.Equal(t, denied.LastSeen, after.LastSeen, "allowed reverse UDP does not keep the denied sentinel alive")
+			assert.Equal(t, uint8(ctOwnerIngress), after.OwnerDirection, "allowed reverse UDP records no new flow")
+			assert.Equal(t, uint8(ctVerdictDeny), after.Verdict)
+
+			verdict, _ = testRun(t, progs.ingressFD, asUDP(inbound.packet()))
+			assert.Equal(t, uint32(tcActShot), verdict, "peer UDP is still denied after the pod sends")
+		})
+
+		t.Run(fam.name+"/reverse/removed ingress rule allows pod TCP reconnect on same ports", func(t *testing.T) {
+			progs := loadPoliciesApplied(t, fam)
+			writeEgressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, DEFAULT_ALLOW, 1)
+			const servicePort = 7946
+			allowIngressTCPPort(t, progs, fam.client.Addr(), servicePort)
+			peer := netip.AddrPortFrom(fam.client.Addr(), servicePort)
+			pod := netip.AddrPortFrom(fam.pod.Addr(), servicePort)
+
+			inbound := tcpSegment{src: peer, dst: pod, seq: 1, flags: tcpFlagSyn}
+			verdict, _ := testRun(t, progs.ingressFD, inbound.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "ingress allows and records the TCP flow")
+
+			clearIngress(t, progs)
+			writeIngressPodStateGeneration(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED, 2)
+			inbound.seq, inbound.flags = 2, tcpFlagAck
+			verdict, _ = testRun(t, progs.ingressFD, inbound.packet())
+			require.Equal(t, uint32(tcActShot), verdict, "ingress rule removal denies the old TCP flow")
+			denied := onlyConntrackValue(t, progs.conntrack)
+			require.Equal(t, uint8(ctOwnerIngress), denied.OwnerDirection)
+			require.Equal(t, uint8(ctVerdictDeny), denied.Verdict)
+
+			outboundSyn := tcpSegment{src: pod, dst: peer, seq: 100, flags: tcpFlagSyn}
+			verdict, _ = testRun(t, progs.egressFD, outboundSyn.packet())
+			require.Equal(t, uint32(tcActOK), verdict, "pod SYN uses egress allow-all and replaces the denied reverse sentinel")
+			allowed := onlyConntrackValue(t, progs.conntrack)
+			assert.Equal(t, uint8(ctOwnerEgress), allowed.OwnerDirection)
+			assert.Equal(t, uint8(ctVerdictAllow), allowed.Verdict)
+
+			synAck := tcpSegment{src: peer, dst: pod, seq: 200, flags: tcpFlagSyn | tcpFlagAck}
+			verdict, _ = testRun(t, progs.ingressFD, synAck.packet())
+			assert.Equal(t, uint32(tcActOK), verdict, "peer SYN-ACK passes as the reply to the pod's new SYN")
+		})
 	}
 }
 

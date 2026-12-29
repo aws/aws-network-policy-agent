@@ -17,8 +17,12 @@ import (
 	"github.com/aws/aws-network-policy-agent/pkg/utils"
 )
 
+// PodState mirrors struct pod_state in the TC programs. The kernel copies the
+// whole value out, so the size must match.
 type PodState struct {
-	State uint8
+	State      uint8
+	_          [3]byte
+	Generation uint32
 }
 
 // formatLastSeen renders last_seen as an age. now must be a CLOCK_MONOTONIC
@@ -273,7 +277,7 @@ func MapWalk(mapID int, mapNamePrefix string) error {
 }
 
 // dumpPodStateMap prints every entry of a pod_state map (BPF_MAP_TYPE_HASH keyed by a
-// __u32 with a single-byte pod_state value). The layout is the same for the IPv4 and IPv6
+// __u32 with a pod_state value). The layout is the same for the IPv4 and IPv6
 // programs, so both MapWalk and MapWalkv6 use it.
 func dumpPodStateMap(mapID int) error {
 	var key, nextKey uint32

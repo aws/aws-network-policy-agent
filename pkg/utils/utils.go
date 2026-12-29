@@ -41,6 +41,15 @@ var (
 	TC_INGRESS_POD_STATE_MAP        = "ingress_pod_state_map"
 	TC_EGRESS_POD_STATE_MAP         = "egress_pod_state_map"
 
+	// Each program's copies of the other direction's maps. Both programs pin
+	// under the pod identifier, so the copies need names of their own.
+	TC_INGRESS_MIRROR_MAP                = "ingress_map_mirror"
+	TC_EGRESS_MIRROR_MAP                 = "egress_map_mirror"
+	TC_CLUSTER_POLICY_INGRESS_MIRROR_MAP = "cp_ingress_map_mirror"
+	TC_CLUSTER_POLICY_EGRESS_MIRROR_MAP  = "cp_egress_map_mirror"
+	TC_INGRESS_POD_STATE_MIRROR_MAP      = "ingress_pod_state_map_mirror"
+	TC_EGRESS_POD_STATE_MIRROR_MAP       = "egress_pod_state_map_mirror"
+
 	CATCH_ALL_PROTOCOL   corev1.Protocol = "ANY_IP_PROTOCOL"
 	DENY_ALL_PROTOCOL    corev1.Protocol = "RESERVED_IP_PROTOCOL_NUMBER"
 	DEFAULT_CLUSTER_NAME                 = "k8s-cluster"
@@ -58,16 +67,24 @@ var NamespacedBPFMaps = []string{
 	TC_CLUSTER_POLICY_EGRESS_MAP,
 	TC_INGRESS_POD_STATE_MAP,
 	TC_EGRESS_POD_STATE_MAP,
+	TC_INGRESS_MIRROR_MAP,
+	TC_EGRESS_MIRROR_MAP,
+	TC_CLUSTER_POLICY_INGRESS_MIRROR_MAP,
+	TC_CLUSTER_POLICY_EGRESS_MIRROR_MAP,
+	TC_INGRESS_POD_STATE_MIRROR_MAP,
+	TC_EGRESS_POD_STATE_MIRROR_MAP,
 }
 
 // NamespacedBPFMapsForDirection returns the maps expected in a loaded BPF
-// program for the given direction. Each program only defines its own
-// direction's maps.
+// program for the given direction: its own direction's maps and its copies of
+// the other direction's.
 func NamespacedBPFMapsForDirection(direction string) []string {
 	if direction == "egress" {
-		return []string{TC_EGRESS_MAP, TC_CLUSTER_POLICY_EGRESS_MAP, TC_EGRESS_POD_STATE_MAP}
+		return []string{TC_EGRESS_MAP, TC_CLUSTER_POLICY_EGRESS_MAP, TC_EGRESS_POD_STATE_MAP,
+			TC_INGRESS_MIRROR_MAP, TC_CLUSTER_POLICY_INGRESS_MIRROR_MAP, TC_INGRESS_POD_STATE_MIRROR_MAP}
 	}
-	return []string{TC_INGRESS_MAP, TC_CLUSTER_POLICY_INGRESS_MAP, TC_INGRESS_POD_STATE_MAP}
+	return []string{TC_INGRESS_MAP, TC_CLUSTER_POLICY_INGRESS_MAP, TC_INGRESS_POD_STATE_MAP,
+		TC_EGRESS_MIRROR_MAP, TC_CLUSTER_POLICY_EGRESS_MIRROR_MAP, TC_EGRESS_POD_STATE_MIRROR_MAP}
 }
 
 func log() logger.Logger {
@@ -582,8 +599,14 @@ type ConntrackKey struct {
 // ConntrackVal mirrors struct conntrack_value in the TC programs. The layout
 // must stay in sync with the C definition.
 type ConntrackVal struct {
-	Value    uint64 // the pod's network policy and cluster policy state pair
-	LastSeen uint64 // monotonic ns when the datapath last saw this flow
+	Value          uint64 // the pod's network policy and cluster policy state pair
+	LastSeen       uint64 // monotonic ns when the datapath last saw this flow
+	NPGeneration   uint32 // namespaced policy generation
+	CPGeneration   uint32 // cluster policy generation
+	OwnerDirection uint8  // hook direction whose policy opened this flow
+	Verdict        uint8  // 1 allowed, 0 denied under that policy
+	OpenerUnknown  uint8  // 1 if either side may have opened this flow
+	_              [5]byte
 }
 
 // KtimeGetNs returns CLOCK_MONOTONIC nanoseconds. This is the clock

@@ -54,7 +54,7 @@ func seedPodState(bpfClient ebpf.BpfClient, podIdentifier string, ingressState, 
 	if err := ebpf.WritePodState(bpfClient, podIdentifier, ebpf.POD_STATE_MAP_KEY, ingressState, egressState); err != nil {
 		return errors.Wrapf(cause, "seeding pod_state also failed: %v", err)
 	}
-	if err := bpfClient.UpdatePodStateEbpfMaps(podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ebpf.DEFAULT_ALLOW, true, true); err != nil {
+	if err := bpfClient.UpdatePodStateEbpfMaps(podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ebpf.DEFAULT_ALLOW, ebpf.DEFAULT_ALLOW, true, true); err != nil {
 		return errors.Wrapf(cause, "seeding default cluster-policy pod_state also failed: %v", err)
 	}
 	return cause
@@ -200,7 +200,7 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 
 			log().Debugf("No active policies present for podIdentifier: %s", podIdentifier)
 			log().Infof("Updating pod_state map to default allow/default deny for podIdentifier: %s for network policy state, value: %d", podIdentifier, defaultPodState)
-			err = s.policyReconciler.GeteBPFClient().UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, defaultPodState, true, true)
+			err = s.policyReconciler.GeteBPFClient().UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, defaultPodState, defaultPodState, true, true)
 			if err != nil {
 				log().Errorf("Pod state map update failed for podIdentifier: %s, while updating network policy state, error: %v", podIdentifier, err)
 				return nil, err
@@ -208,7 +208,7 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 
 			log().Infof("Updating pod_state map to default allow for podIdentifier: %s, for cluster network policy state, value: %d", podIdentifier, ebpf.DEFAULT_ALLOW)
 			// No concept of default deny for cluster policies. Either we have a rule that allows or denies traffic
-			err = s.clusterPolicyReconciler.GeteBPFClient().UpdatePodStateEbpfMaps(podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ebpf.DEFAULT_ALLOW, true, true)
+			err = s.clusterPolicyReconciler.GeteBPFClient().UpdatePodStateEbpfMaps(podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ebpf.DEFAULT_ALLOW, ebpf.DEFAULT_ALLOW, true, true)
 			if err != nil {
 				log().Errorf("Pod state map update failed for podIdentifier: %s while updating cluster network policy state, error: %v", podIdentifier, err)
 				return nil, err

@@ -41,6 +41,12 @@ struct conntrack_key {
 struct conntrack_value {
    __u64 val;
    __u64 last_seen;
+   __u32 np_generation;
+   __u32 cp_generation;
+   __u8 owner_direction;
+   __u8 verdict;
+   __u8 opener_unknown;
+   __u8 pad[5];
 };
 
 struct bpf_map_def_pvt SEC("maps") aws_conntrack_map = {

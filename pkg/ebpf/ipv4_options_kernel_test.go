@@ -53,12 +53,14 @@ func TestIPv4OptionsPolicyKernel(t *testing.T) {
 		t.Run(ingressBinary, func(t *testing.T) {
 			removeTestPins()
 			progs := loadFamily(t, dir, fam, ingressBinary)
-			writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
-			writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+			writeIngressPodState(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+			writeEgressPodState(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED)
 			port, tcp, udp := int32(allowedPort), corev1.ProtocolTCP, corev1.ProtocolUDP
 			ports := []v1alpha1.Port{{Protocol: &tcp, Port: &port}, {Protocol: &udp, Port: &port}}
 			allowPorts(t, progs.ingress, fam.client.Addr(), ports)
+			allowPorts(t, progs.egressProgramIngress, fam.client.Addr(), ports)
 			allowPorts(t, progs.egress, fam.client.Addr(), ports)
+			allowPorts(t, progs.ingressProgramEgress, fam.client.Addr(), ports)
 
 			for _, d := range []struct {
 				name     string
@@ -97,6 +99,7 @@ func TestIPv4OptionsPolicyKernel(t *testing.T) {
 
 			// A reply with options passes as part of the flow recorded without them.
 			clearMap(t, progs.conntrack)
+			allowEgressTCPPort(t, progs, fam.client.Addr(), allowedPort)
 			out := tcpSegment{src: fam.pod, dst: netip.AddrPortFrom(fam.client.Addr(), allowedPort), seq: 1, flags: tcpFlagSyn}
 			verdict, _ := testRun(t, progs.egressFD, out.packet())
 			require.Equal(t, uint32(tcActOK), verdict, "egress allows the pod's SYN")

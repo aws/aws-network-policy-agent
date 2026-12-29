@@ -44,10 +44,18 @@ func withExtHeaderChain(frame []byte, headerType byte, count int) []byte {
 	return out
 }
 
-// asUDP relabels an IPv6 frame's transport header as UDP. The ports stay where
-// both headers keep them.
+// asUDP relabels a frame's transport header as UDP. The ports stay where TCP
+// and UDP both keep them.
 func asUDP(frame []byte) []byte {
 	out := append([]byte{}, frame...)
+	if binary.BigEndian.Uint16(out[12:]) == ethTypeIPv4 {
+		ip := out[ethHeaderLen : ethHeaderLen+ipv4HeaderLen]
+		ip[9] = 17
+		ip[10], ip[11] = 0, 0
+		sum := checksum(ip)
+		ip[10], ip[11] = byte(sum>>8), byte(sum)
+		return out
+	}
 	out[ethHeaderLen+6] = 17
 	return out
 }
@@ -77,8 +85,8 @@ func TestHopByHopPolicyKernel(t *testing.T) {
 	progs := loadFamily(t, dir, fam, fam.ingressBinaries[0])
 
 	t.Run("ingress", func(t *testing.T) {
-		writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
-		allowTCPPort(t, progs.ingress, fam.client.Addr(), allowedPort)
+		writeIngressPodState(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+		allowIngressTCPPort(t, progs, fam.client.Addr(), allowedPort)
 		to := func(port uint16) tcpSegment {
 			return tcpSegment{src: fam.client, dst: netip.AddrPortFrom(fam.pod.Addr(), port), seq: 1, flags: tcpFlagSyn}
 		}
@@ -117,10 +125,11 @@ func TestHopByHopPolicyKernel(t *testing.T) {
 	t.Run("ingress, rule for any protocol", func(t *testing.T) {
 		// A rule with no ports allows every protocol and port, including
 		// packets behind a Hop-by-Hop header and protocol 0.
-		writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+		writeIngressPodState(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED)
 		peer := netip.MustParseAddrPort("[fd00::3]:40000")
 		key, value := policyKey(peer.Addr()), utils.ComputeTrieValue(nil, true, false)
 		require.NoError(t, progs.ingress.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&key[0])), uintptr(unsafe.Pointer(&value[0])), 0))
+		require.NoError(t, progs.egressProgramIngress.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&key[0])), uintptr(unsafe.Pointer(&value[0])), 0))
 		syn := tcpSegment{src: peer, dst: netip.AddrPortFrom(fam.pod.Addr(), 9090), seq: 1, flags: tcpFlagSyn}.packet()
 		for _, tc := range []struct {
 			name   string
@@ -137,8 +146,8 @@ func TestHopByHopPolicyKernel(t *testing.T) {
 	})
 
 	t.Run("egress", func(t *testing.T) {
-		writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
-		allowTCPPort(t, progs.egress, fam.client.Addr(), allowedPort)
+		writeEgressPodState(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+		allowEgressTCPPort(t, progs, fam.client.Addr(), allowedPort)
 		to := func(port uint16) tcpSegment {
 			return tcpSegment{src: fam.pod, dst: netip.AddrPortFrom(fam.client.Addr(), port), seq: 1, flags: tcpFlagSyn}
 		}
@@ -179,7 +188,7 @@ func TestHopByHopReplyKernel(t *testing.T) {
 	fam := family{"v6", netip.MustParseAddrPort("[fd00::1]:443"), netip.MustParseAddrPort("[fd00:1::2]:40000"),
 		EVENTS_V6_BINARY, TC_V6_EGRESS_BINARY, []string{TC_V6_INGRESS_BINARY}}
 	progs := loadFamily(t, dir, fam, fam.ingressBinaries[0])
-	writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
+	writeEgressPodState(t, progs, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 	syn := tcpSegment{src: fam.pod, dst: fam.client, seq: 1, flags: tcpFlagSyn}.packet()
 	synAck := tcpSegment{src: fam.client, dst: fam.pod, seq: 100, flags: tcpFlagSyn | tcpFlagAck}.packet()
 	for _, tc := range []struct {
@@ -203,10 +212,10 @@ func TestIPv4ProtocolZeroPolicyKernel(t *testing.T) {
 	fam := family{"v4", netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.1.2:80"),
 		EVENTS_BINARY, TC_EGRESS_BINARY, []string{TC_INGRESS_BINARY}}
 	progs := loadFamily(t, dir, fam, fam.ingressBinaries[0])
-	writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
-	writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, POLICIES_APPLIED)
-	allowTCPPort(t, progs.ingress, fam.client.Addr(), allowedPort)
-	allowTCPPort(t, progs.egress, fam.client.Addr(), allowedPort)
+	writeIngressPodState(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+	writeEgressPodState(t, progs, POD_STATE_MAP_KEY, POLICIES_APPLIED)
+	allowIngressTCPPort(t, progs, fam.client.Addr(), allowedPort)
+	allowEgressTCPPort(t, progs, fam.client.Addr(), allowedPort)
 
 	in := tcpSegment{src: fam.client, dst: netip.AddrPortFrom(fam.pod.Addr(), allowedPort), seq: 1, flags: tcpFlagSyn}
 	out := tcpSegment{src: fam.pod, dst: netip.AddrPortFrom(fam.client.Addr(), allowedPort), seq: 1, flags: tcpFlagSyn}

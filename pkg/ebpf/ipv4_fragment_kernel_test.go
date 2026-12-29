@@ -109,8 +109,8 @@ func TestIPv4FragmentPortsKernel(t *testing.T) {
 			progs := loadFamily(t, dir, fam, ingressBinary)
 			// Allow, so the packet reaches policy evaluation and records a
 			// flow whose key the test can read. A denied packet records none.
-			writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
-			writePodState(t, progs.egressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
+			writeIngressPodState(t, progs, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
+			writeEgressPodState(t, progs, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 			require.NoError(t, writeTCConfig(progs.config, false, POLICY_EVENT_SCOPE_ALL))
 
 			for _, d := range []struct {
@@ -159,8 +159,8 @@ func TestIPv4FragmentPortsKernel(t *testing.T) {
 			t.Run("denied later fragment is dropped, not answered with a RST", func(t *testing.T) {
 				clearMap(t, progs.conntrack)
 				clearMap(t, progs.pending)
-				writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, DEFAULT_DENY)
-				defer writePodState(t, progs.ingressPodState, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
+				writeIngressPodState(t, progs, POD_STATE_MAP_KEY, DEFAULT_DENY)
+				defer writeIngressPodState(t, progs, POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 				require.NoError(t, writeTCConfig(progs.config, true, POLICY_EVENT_SCOPE_ALL))
 				defer func() { require.NoError(t, writeTCConfig(progs.config, false, POLICY_EVENT_SCOPE_ALL)) }()
 

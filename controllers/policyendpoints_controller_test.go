@@ -1965,15 +1965,15 @@ func TestUpdateeBPFMaps_FailClosed(t *testing.T) {
 		return r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.POLICIES_APPLIED, ebpf.POLICIES_APPLIED)
 	})
 
-	// Asymmetric states (ingress-only NP): two separate UpdatePodStateEbpfMaps calls, after the
-	// rule refresh.
-	t.Run("asymmetric states use two pod-state calls", func(t *testing.T) {
+	// Asymmetric states (ingress-only NP): one UpdatePodStateEbpfMaps call writes both
+	// directions after the rule refresh so they share one policy generation.
+	t.Run("asymmetric states share one pod-state generation", func(t *testing.T) {
 		mock := &ebpf.MockBpfClient{}
 		r := &PolicyEndpointsReconciler{ebpfClient: mock}
 		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.POLICIES_APPLIED, ebpf.DEFAULT_ALLOW)
 		assert.NoError(t, err)
 		assert.Equal(t,
-			[]string{"UpdateEbpfMaps", "UpdatePodStateEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
+			[]string{"UpdateEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
 			mock.CallLog)
 		assert.Equal(t, ebpf.POLICIES_APPLIED, mock.LastIngressPodState)
 		assert.Equal(t, ebpf.DEFAULT_ALLOW, mock.LastEgressPodState)
@@ -2064,15 +2064,16 @@ func TestUpdateClusterPolicyBPFMaps_FailClosed(t *testing.T) {
 		return r.updateClusterPolicyBPFMaps("test-pod-id", nil, nil)
 	})
 
-	// Asymmetric states (ingress-only Admin CNP): two separate UpdatePodStateEbpfMaps calls.
-	t.Run("asymmetric states use two cp pod-state calls", func(t *testing.T) {
+	// Asymmetric states (ingress-only Admin CNP): one UpdatePodStateEbpfMaps call writes
+	// both directions so they share one policy generation.
+	t.Run("asymmetric states share one cp pod-state generation", func(t *testing.T) {
 		mock := &ebpf.MockBpfClient{}
 		r := &ClusterPolicyEndpointsReconciler{ebpfClient: mock}
 		ingressRules := []fwrp.EbpfFirewallRules{{IPCidr: "192.168.1.0/24"}}
 		err := r.updateClusterPolicyBPFMaps("test-pod-id", ingressRules, nil)
 		assert.NoError(t, err)
 		assert.Equal(t,
-			[]string{"UpdateClusterPolicyEbpfMaps", "UpdatePodStateEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
+			[]string{"UpdateClusterPolicyEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
 			mock.CallLog)
 		k := ebpf.PodStateKey{PodIdentifier: "test-pod-id", MapKey: ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY}
 		assert.Equal(t, ebpf.POLICIES_APPLIED, mock.IngressCpPodStateByIdentifier[k])

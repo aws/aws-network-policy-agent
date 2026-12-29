@@ -1601,7 +1601,7 @@ func TestClusterPolicySlices_MapReclamation(t *testing.T) {
 	t.Run("seeding the namespaced default does not overwrite an existing verdict", func(t *testing.T) {
 		fx := newCPEFixture(t)
 		require.NoError(t, fx.bpf.UpdatePodStateEbpfMaps(nginx,
-			ebpf.POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, true, true))
+			ebpf.POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, ebpf.POLICIES_APPLIED, true, true))
 
 		fx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1",
 			pods:    []podRef{localPod("nginx-aaa", "10.1.1.1")},
