@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"time"
 	"unsafe"
 
 	goebpfmaps "github.com/aws/aws-ebpf-sdk-go/pkg/maps"
@@ -18,6 +19,9 @@ import (
 var (
 	CONNTRACK_MAP_PIN_PATH = "/sys/fs/bpf/globals/aws/maps/global_aws_conntrack_map"
 )
+
+// gcStampSettle is how long an eviction pass waits after publishing its start before reading the kernel conntrack table.
+const gcStampSettle = 50 * time.Millisecond
 
 // entryActiveFromRead reports whether an entry must be kept. An entry counts as
 // active if the datapath stamped it at or after gcStart, or if the re-read
@@ -44,6 +48,28 @@ func (c *conntrackClient) isEntryActive(key unsafe.Pointer, gcStart uint64) bool
 	return entryActiveFromRead(cur, err, gcStart)
 }
 
+// startEvictionPass publishes the pass start to the datapath and returns it; false means skip the pass.
+func (c *conntrackClient) startEvictionPass() (uint64, bool) {
+	gcStart, err := utils.KtimeGetNs()
+	if err != nil {
+		// Without a reference time every entry would look stale, so skip the
+		// cycle rather than risk deleting active entries.
+		log().Errorf("clock_gettime(CLOCK_MONOTONIC) failed, GC skipping eviction this cycle: %v", err)
+		return 0, false
+	}
+	if c.publishGCStart == nil {
+		log().Errorf("no writer for the datapath's GC pass start, GC skipping eviction this cycle")
+		return 0, false
+	}
+	if err := c.publishGCStart(gcStart); err != nil {
+		log().Errorf("failed to publish the GC pass start to the datapath, GC skipping eviction this cycle: %v", err)
+		return 0, false
+	}
+	// A packet handled while the stamp was being written did not refresh its entry; this lets the kernel record its flow before the table is read.
+	time.Sleep(gcStampSettle)
+	return gcStart, true
+}
+
 func log() logger.Logger {
 	return logger.Get()
 }
@@ -56,7 +82,9 @@ type ConntrackClient interface {
 var _ ConntrackClient = (*conntrackClient)(nil)
 
 type conntrackClient struct {
-	conntrackMap          goebpfmaps.BpfMap
+	conntrackMap goebpfmaps.BpfMap
+	// publishGCStart writes an eviction pass's start to ct_stamp_after in aws_tc_config.
+	publishGCStart        func(gcStart uint64) error
 	kernelTable           conntrackTable
 	enableIPv6            bool
 	hydratelocalConntrack bool
@@ -64,9 +92,10 @@ type conntrackClient struct {
 	localConntrackV6Cache map[utils.ConntrackKeyV6]bool
 }
 
-func NewConntrackClient(conntrackMap goebpfmaps.BpfMap, enableIPv6 bool) *conntrackClient {
+func NewConntrackClient(conntrackMap goebpfmaps.BpfMap, publishGCStart func(gcStart uint64) error, enableIPv6 bool) *conntrackClient {
 	return &conntrackClient{
 		conntrackMap:          conntrackMap,
+		publishGCStart:        publishGCStart,
 		kernelTable:           netlinkConntrackTable{},
 		enableIPv6:            enableIPv6,
 		hydratelocalConntrack: true,
@@ -140,11 +169,8 @@ func (c *conntrackClient) CleanupConntrackMap() {
 	} else {
 		// Conntrack table is already hydrated from previous run
 		// So read from kernel conntrack table
-		gcStart, err := utils.KtimeGetNs()
-		if err != nil {
-			// Without a reference time every entry would look stale, so skip the
-			// cycle rather than risk deleting active entries.
-			log().Errorf("clock_gettime(CLOCK_MONOTONIC) failed, GC skipping eviction this cycle: %v", err)
+		gcStart, ok := c.startEvictionPass()
+		if !ok {
 			c.hydratelocalConntrack = true
 			return
 		}
@@ -225,11 +251,8 @@ func (c *conntrackClient) Cleanupv6ConntrackMap() {
 	} else {
 		// Conntrack table is already hydrated from previous run
 		// So read from kernel conntrack table
-		gcStart, err := utils.KtimeGetNs()
-		if err != nil {
-			// Without a reference time every entry would look stale, so skip the
-			// cycle rather than risk deleting active entries.
-			log().Errorf("clock_gettime(CLOCK_MONOTONIC) failed, GC skipping eviction this cycle: %v", err)
+		gcStart, ok := c.startEvictionPass()
+		if !ok {
 			c.hydratelocalConntrack = true
 			return
 		}

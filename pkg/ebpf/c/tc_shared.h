@@ -25,6 +25,11 @@ struct tc_config {
 	// POLICY_EVENT_SCOPE_DENY in policy_events.h). Written by the agent at every
 	// start, from --policy-event-logs-scope and the log level.
 	__u32 policy_event_scope;
+	// Start of the conntrack GC's current eviction pass, on the
+	// bpf_ktime_get_ns clock. The TC programs refresh a flow's last_seen only
+	// while it is older than this (see ct_last_seen.h). Zero at every agent
+	// start, until the GC publishes its first pass.
+	__u64 ct_stamp_after;
 };
 
 // aws_tcp_reset_pending marks the RSTs the ingress program sent, so the egress
