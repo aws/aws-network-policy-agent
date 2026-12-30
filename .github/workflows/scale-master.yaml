@@ -1,22 +1,12 @@
-# Scheduled scale test of the default branch.
+# Scheduled scale test of the default branch: requests an internal scale-test
+# run of the current commit (scale-request.yaml) and waits for its result. A
+# FAIL or ERROR verdict, or no verdict in time, turns this run red; that red
+# run is the team's alarm for a load-dependent regression. A busy harness
+# stays green with a warning, because the commit was not tested at all.
 #
-# Builds the current default-branch image, pushes it to the scale-test ECR
-# repository in the CI account, writes a request object to the scale bucket,
-# and then polls for the result object the test backend writes when the run
-# completes. A FAIL or ERROR verdict, or no verdict within the polling window,
-# turns this run red — the red run in the Actions tab is the team's alarm for
-# a load-dependent regression on the default branch. A run that finds the
-# harness busy with another test stays green with a warning, because the
-# default branch was not tested at all.
-#
-# The public output of this workflow is the verdict plus the names of any
-# violated gates. Thresholds and measured values never appear here; they stay
-# inside the internal test backend.
-#
-# Configuration: the role ARNs, bucket, and registry come from repository
-# secrets (SCALE_TRIGGER_ROLE_ARN, SCALE_POSTER_ROLE_ARN, SCALE_BUCKET,
-# SCALE_ECR_REGISTRY), so the account id stays out of the source and is masked
-# in logs.
+# Public output is the verdict and the names of violated gates, never
+# thresholds or measured values. The role ARNs, bucket, and registry come from
+# repository secrets, so the account id stays out of the source and the logs.
 name: Scale Tests (default branch)
 
 on:
@@ -39,254 +29,65 @@ concurrency:
   group: scale-master
   cancel-in-progress: false
 
-env:
-  AWS_REGION: us-west-2
-  ECR_REPOSITORY: aws-network-policy-agent-pr
-  # Local name of the built image; it never reaches a registry under this name.
-  LOCAL_IMAGE: scale-under-test:build
-
 jobs:
-  # Fails fast, before the build, when the repository is not configured.
-  config:
+  request:
     # Run only from the default branch of this repository; the trigger role's
     # trust policy is the enforcement, this guard just fails fast.
     if: github.repository == 'aws/aws-network-policy-agent' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Check the scale-test configuration
-        env:
-          SCALE_TRIGGER_ROLE_ARN: ${{ secrets.SCALE_TRIGGER_ROLE_ARN }}
-          SCALE_POSTER_ROLE_ARN: ${{ secrets.SCALE_POSTER_ROLE_ARN }}
-          SCALE_BUCKET: ${{ secrets.SCALE_BUCKET }}
-          SCALE_ECR_REGISTRY: ${{ secrets.SCALE_ECR_REGISTRY }}
-        run: |
-          set -euo pipefail
-          missing=()
-          for name in SCALE_TRIGGER_ROLE_ARN SCALE_POSTER_ROLE_ARN SCALE_BUCKET SCALE_ECR_REGISTRY; do
-            [[ -n "${!name:-}" ]] || missing+=("${name}")
-          done
-          if (( ${#missing[@]} > 0 )); then
-            echo "::error::scale tests are not configured: set the repository secrets ${missing[*]}"
-            exit 1
-          fi
-
-  # Builds the default-branch commit with no cloud credentials and no OIDC
-  # token; the image leaves this job only as an artifact.
-  build:
-    needs: config
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Build the image under test
-        run: |
-          set -euo pipefail
-          DOCKER_BUILDKIT=1 make docker-build IMAGE="${LOCAL_IMAGE%%:*}" VERSION="${LOCAL_IMAGE##*:}"
-          docker save "${LOCAL_IMAGE}" -o image.tar
-
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: scale-image
-          path: image.tar
-          retention-days: 1
-          if-no-files-found: error
-
-  # Pushes the image with the bounded trigger role (push to one ECR repository
-  # and write requests/ objects), mints the request id, and writes the
-  # request. Runs no repository code: the image is opaque data here.
-  push:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
       id-token: write
-    env:
+    uses: ./.github/workflows/scale-request.yaml
+    with:
+      sha: ${{ github.sha }}
+    secrets:
+      SCALE_TRIGGER_ROLE_ARN: ${{ secrets.SCALE_TRIGGER_ROLE_ARN }}
+      SCALE_POSTER_ROLE_ARN: ${{ secrets.SCALE_POSTER_ROLE_ARN }}
       SCALE_BUCKET: ${{ secrets.SCALE_BUCKET }}
-      ECR_REGISTRY: ${{ secrets.SCALE_ECR_REGISTRY }}
-    outputs:
-      request-id: ${{ steps.request.outputs.request-id }}
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: scale-image
-
-      - name: Load the image
-        run: |
-          set -euo pipefail
-          docker load -i image.tar
-          docker image inspect "${LOCAL_IMAGE}" >/dev/null
-
-      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
-        with:
-          role-to-assume: ${{ secrets.SCALE_TRIGGER_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          mask-aws-account-id: true
-
-      - name: Push the image under test
-        id: push
-        run: |
-          set -euo pipefail
-
-          aws ecr get-login-password --region "${AWS_REGION}" \
-            | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
-
-          # Unique tag per run attempt: the repository enforces immutable
-          # tags, and image builds are not byte-reproducible, so a rebuild of
-          # the same commit must land on a fresh tag.
-          TAG="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          IMAGE="${ECR_REGISTRY}/${ECR_REPOSITORY}"
-          docker tag "${LOCAL_IMAGE}" "${IMAGE}:${TAG}"
-          docker push "${IMAGE}:${TAG}" | tee push.log
-
-          # The manifest digest is the image's identity everywhere downstream:
-          # the request carries it and the backend verifies it exists in the
-          # repository before starting a run.
-          DIGEST=$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' push.log | tail -n 1)
-          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "could not determine the pushed image digest"; exit 1; }
-          echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
-
-      - name: Write the scale-test request
-        id: request
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: |
-          set -euo pipefail
-
-          # The request id names both the request and the result object, and
-          # must equal the object key stem. Default-branch requests carry no
-          # prNumber; requester and workflowRunId are traceability fields.
-          REQUEST_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          jq -n \
-            --arg requestId "${REQUEST_ID}" \
-            --arg repo "${GITHUB_REPOSITORY}" \
-            --arg sha "${GITHUB_SHA}" \
-            --arg imageDigest "${DIGEST}" \
-            --arg requester "${GITHUB_ACTOR}" \
-            --argjson workflowRunId "${GITHUB_RUN_ID}" \
-            '{requestId: $requestId, repo: $repo, sha: $sha, imageDigest: $imageDigest,
-              requester: $requester, workflowRunId: $workflowRunId}' > request.json
-          aws s3api put-object \
-            --bucket "${SCALE_BUCKET}" \
-            --key "requests/${REQUEST_ID}.json" \
-            --body request.json \
-            --content-type application/json >/dev/null
-
-          echo "request-id=${REQUEST_ID}" >> "${GITHUB_OUTPUT}"
-          {
-            echo "## Scale test requested"
-            echo "- Request: \`${REQUEST_ID}\`"
-            echo "- Commit: \`${GITHUB_SHA}\`"
-            echo "- Image digest: \`${DIGEST}\`"
-          } >> "${GITHUB_STEP_SUMMARY}"
+      SCALE_ECR_REGISTRY: ${{ secrets.SCALE_ECR_REGISTRY }}
 
   verdict:
-    needs: push
+    needs: request
     runs-on: ubuntu-latest
     # The test run takes several hours; poll well past the longest expected
     # run before giving up.
     timeout-minutes: 350
     permissions:
+      contents: read
       id-token: write
-    env:
-      REQUEST_ID: ${{ needs.push.outputs.request-id }}
-      SCALE_BUCKET: ${{ secrets.SCALE_BUCKET }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       # The poster role can only read results/. The session must outlast the
-      # polling window below (the role's MaxSessionDuration allows 6 h).
+      # polling window (the role's MaxSessionDuration allows 6 h).
       - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.SCALE_POSTER_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          aws-region: us-west-2
           role-duration-seconds: 21600
           mask-aws-account-id: true
 
-      - name: Poll for the result and report the verdict
+      - name: Read the result
+        id: result
+        env:
+          SCALE_BUCKET: ${{ secrets.SCALE_BUCKET }}
+          REQUEST_ID: ${{ needs.request.outputs.request-id }}
+        run: .github/scripts/scale-result.sh "${SCALE_BUCKET}" "${REQUEST_ID}" >> "${GITHUB_OUTPUT}"
+
+      - name: Report the verdict
+        env:
+          VERDICT: ${{ steps.result.outputs.verdict }}
+          GATES: ${{ steps.result.outputs.gates }}
+          CATEGORY: ${{ steps.result.outputs.category }}
         run: |
           set -euo pipefail
-
-          # 0: the result is in result.json. 1: not there yet — a missing key
-          # answers 403 because the role has no ListBucket, and other errors
-          # may be transient. 2: the credentials themselves were rejected.
-          read_result() {
-            local err
-            if err=$(aws s3api get-object --bucket "${SCALE_BUCKET}" \
-                --key "results/${REQUEST_ID}.json" result.json 2>&1 >/dev/null); then
-              return 0
-            fi
-            if grep -qE 'ExpiredToken|InvalidAccessKeyId|InvalidClientTokenId|InvalidToken|SignatureDoesNotMatch|UnrecognizedClientException|Unable to locate credentials' <<< "${err}"; then
-              grep -oE '\([A-Za-z]+\)' <<< "${err}" | head -n 1 > error-code || true
-              return 2
-            fi
-            return 1
-          }
-
-          # Bounded poll: one read every 10 minutes for up to 340 minutes.
-          deadline=$(( $(date +%s) + 340 * 60 ))
-          while true; do
-            rc=0
-            read_result || rc=$?
-            if (( rc == 0 )); then
-              break
-            fi
-            if (( rc == 2 )); then
-              {
-                echo "## Scale test verdict: ERROR"
-                echo "- The poster role's credentials were rejected $(cat error-code), so the result could not be read."
-                echo "- The test run itself may still complete; check the role's session duration and trust."
-              } >> "${GITHUB_STEP_SUMMARY}"
-              echo "::error::credentials rejected while reading the scale result"
-              exit 1
-            fi
-            if (( $(date +%s) >= deadline )); then
-              echo "## Scale test verdict: TIMEOUT" >> "${GITHUB_STEP_SUMMARY}"
-              echo "- No result for request \`${REQUEST_ID}\` within the polling window." >> "${GITHUB_STEP_SUMMARY}"
-              echo "- Recovery: dispatch this workflow again (a fresh request id)." >> "${GITHUB_STEP_SUMMARY}"
-              exit 1
-            fi
-            sleep 600
-          done
-
-          # This job writes its own summary text from individual fields and
-          # never prints the result object, so a number can never leak into
-          # public workflow logs. Gate names are designed to carry no digits;
-          # keep only letters, spaces, commas, and dashes anyway as defense in
-          # depth.
-          VERDICT=$(jq -r '.verdict // empty' result.json | tr -cd 'A-Z')
-          GATES=$(jq -r '(.violatedGateNames // []) | join(", ")' result.json | tr -cd 'A-Za-z _,-')
-          CATEGORY=$(jq -r '.errorCategory // empty' result.json | tr -cd 'a-z-')
-
-          {
-            echo "## Scale test verdict: ${VERDICT:-UNKNOWN}"
-            echo "- Request: \`${REQUEST_ID}\`"
-            echo "- Commit: \`${GITHUB_SHA}\`"
-          } >> "${GITHUB_STEP_SUMMARY}"
-          case "${VERDICT}" in
-            PASS)
-              exit 0
-              ;;
-            FAIL)
-              echo "- Violated gates: ${GATES}" >> "${GITHUB_STEP_SUMMARY}"
-              exit 1
-              ;;
-            ERROR)
-              echo "- Error category: ${CATEGORY}" >> "${GITHUB_STEP_SUMMARY}"
-              if [[ "${CATEGORY}" == "busy" ]]; then
-                # Not a regression, but main went untested: stay green, stay visible.
-                echo "- \`main\` was not tested: another scale run held the harness. The next scheduled run tries again." >> "${GITHUB_STEP_SUMMARY}"
-                echo "::warning::main was not tested: another scale run held the harness"
-                exit 0
-              fi
-              exit 1
-              ;;
-            *)
-              echo "- Unrecognized verdict in the result object." >> "${GITHUB_STEP_SUMMARY}"
-              exit 1
-              ;;
+          echo "## Scale test verdict: ${VERDICT:-UNKNOWN}${GATES:+ (violated gates: ${GATES})}${CATEGORY:+ (category: ${CATEGORY})}" >> "${GITHUB_STEP_SUMMARY}"
+          case "${VERDICT}:${CATEGORY}" in
+            PASS:) ;;
+            ERROR:busy) echo "::warning::main was not tested: another scale run held the harness. The next scheduled run tries again." ;;
+            TIMEOUT:) echo "::error::no verdict within the polling window; dispatch this workflow again"; exit 1 ;;
+            *) exit 1 ;;
           esac
