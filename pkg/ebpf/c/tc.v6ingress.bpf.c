@@ -2,6 +2,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
+#include "ct_deny.h"
 
 #define BPF_F_NO_PREALLOC 1
 #define ETH_HLEN 14
@@ -29,10 +30,10 @@
 #define CT_VAL_DEFAULT_ALLOW 0
 #define CT_VAL_DEFAULT_ALLOW_DEFAULT_ALLOW 2
 #define CT_VAL_DEFAULT_ALLOW_DEFAULT_DENY 3
-#define CT_VAL_DEFAULT_ALLOW_POLICIES_APPLIED 4
-#define CT_VAL_POLICIES_APPLIED_DEFAULT_ALLOW 5
-#define CT_VAL_POLICIES_APPLIED_DEFAULT_DENY 6
-#define CT_VAL_POLICIES_APPLIED_POLICIES_APPLIED 7
+#define CT_VAL_DEFAULT_ALLOW_POLICIES_APPLIED 8
+#define CT_VAL_POLICIES_APPLIED_DEFAULT_ALLOW 9
+#define CT_VAL_POLICIES_APPLIED_DEFAULT_DENY 11
+#define CT_VAL_POLICIES_APPLIED_POLICIES_APPLIED 10
 
 #define GET_CT_VAL(a, b) \
     ((a) == DEFAULT_ALLOW && (b) == DEFAULT_ALLOW ? CT_VAL_DEFAULT_ALLOW_DEFAULT_ALLOW : \
@@ -136,7 +137,15 @@ struct bpf_map_def_pvt SEC("maps") ingress_pod_state_map = {
 };
 
 struct bpf_map_def_pvt aws_conntrack_map;
-struct bpf_map_def_pvt policy_events;
+#include "policy_events.h"
+
+// tc.shared.bpf.o's maps, declared without a definition so the loader links
+// them to the agent's pinned copies instead of creating new ones.
+struct bpf_map_def_pvt aws_tc_config;
+struct bpf_map_def_pvt aws_tcp_reset_pending;
+
+#include "rst_on_deny.h"
+#include "helper.h"
 
 static __always_inline int evaluateClusterPolicyByLookUp(struct keystruct trie_key, struct conntrack_key flow_key, __u32 *admin_tier_priority, __u8 *baseline_tier_action) {
 
@@ -193,7 +202,7 @@ static __always_inline int evaluateNamespacePolicyByLookUp(struct keystruct trie
 	}
 
 	for (int i = 0; i < MAX_PORT_PROTOCOL; i++, trie_val++){
-		if (trie_val->protocol == RESERVED_IP_PROTOCOL) {
+		if (trie_val->protocol == RESERVED_IP_PROTOCOL || trie_val->protocol == 0) {
 			return ACTION_DENY;
 		}
 
@@ -244,7 +253,7 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 			case ACTION_DENY: {
 				evt->verdict = 0;
 				evt->tier = ADMIN_TIER;
-				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				emit_deny_event(evt);
 				return BPF_DROP;
 			}
 			case ACTION_ALLOW: {
@@ -252,7 +261,9 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 				bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 				evt->verdict = 1;
 				evt->tier = ADMIN_TIER;
-				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				if (policy_scope_allows_accept()) {
+					bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				}
 				return BPF_OK;
 			}
 			default:
@@ -268,13 +279,15 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 			bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0); // 0 - BPF_ANY
 			evt->verdict = 1;
 			evt->tier = NETWORK_POLICY_TIER;
-			bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+			if (policy_scope_allows_accept()) {
+				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+			}
 			return BPF_OK;
 		}
 		case ACTION_DENY:{
 			evt->verdict = 0;
 			evt->tier = NETWORK_POLICY_TIER;
-			bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+			emit_deny_event(evt);
 			return BPF_DROP;
 		}
 		case ACTION_PASS:
@@ -282,7 +295,7 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 			case ACTION_DENY: {
 				evt->verdict = 0;
 				evt->tier = BASELINE_TIER;
-				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				emit_deny_event(evt);
 				return BPF_DROP;
 			}
 			case ACTION_ALLOW: {
@@ -290,7 +303,9 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 				bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 				evt->verdict = 1;
 				evt->tier = BASELINE_TIER;
-				bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				if (policy_scope_allows_accept()) {
+					bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+				}
 				return BPF_OK;
 			}
 			case ACTION_PASS:{
@@ -300,13 +315,15 @@ static __always_inline int evaluateFlow(struct keystruct trie_key, struct conntr
 					bpf_map_update_elem(&aws_conntrack_map, &flow_key, &flow_val, 0);
 					evt->verdict = 1;
 					evt->tier = DEFAULT_TIER;
-					bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+					if (policy_scope_allows_accept()) {
+						bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+					}
 					return BPF_OK;
 				}
 				case DEFAULT_DENY: {
 					evt->verdict = 0;
 					evt->tier = DEFAULT_TIER;
-					bpf_ringbuf_output(&policy_events, evt, sizeof(*evt), 0);
+					emit_deny_event(evt);
 					return BPF_DROP;
 					}
 				}
@@ -327,6 +344,7 @@ int handle_ingress(struct __sk_buff *skb)
     struct conntrack_value *flow_val;
 	struct conntrack_key reverse_flow_key;
 	struct conntrack_value *reverse_flow_val;
+	bool is_tcp_syn = false;
 	void *data_end = (void *)(long)skb->data_end;
 	void *data = (void *)(long)skb->data;
 	struct data_t evt = {};
@@ -334,62 +352,49 @@ int handle_ingress(struct __sk_buff *skb)
     __builtin_memset(&flow_key, 0, sizeof(flow_key));
 	__builtin_memset(&reverse_flow_key, 0, sizeof(reverse_flow_key));
 
+	/* Linearize the L2+L3+L4 headers so a packet whose headers sit in
+	 * non-linear skb frags reaches the policy evaluator: the verifier can
+	 * read only [skb->data, skb->data_end), which covers only the linear
+	 * region. The pre-check keeps already-linear packets on the direct
+	 * fast path, so the helper (and its clone-copy / allocation via
+	 * skb_ensure_writable) only runs when needed. Fail closed on helper
+	 * error, then re-derive data/data_end. */
+	__u32 need = sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + sizeof(struct tcphdr);
+	if (need > skb->len)
+		need = skb->len;
+	if (data + need > data_end) {
+		if (bpf_skb_pull_data(skb, need) < 0)
+			return BPF_DROP;
+		data_end = (void *)(long)skb->data_end;
+		data = (void *)(long)skb->data;
+	}
+
 	struct ethhdr *ether = data;
 	if (data + sizeof(*ether) > data_end) {
-		return BPF_OK;
+		goto unparsed;
 	}
 
 	if (ether->h_proto == 0xdd86) {  // htons(ETH_P_IPV6) -> 0x086ddU
 		data += sizeof(*ether);
 		struct ipv6hdr *ip = data;
-		struct tcphdr *l4_tcp_hdr = data + sizeof(struct ipv6hdr);
-		struct udphdr *l4_udp_hdr = data + sizeof(struct ipv6hdr);
-		struct sctphdr *l4_sctp_hdr = data + sizeof(struct ipv6hdr);
 
 		if (data + sizeof(*ip) > data_end) {
-			return BPF_OK;
+			goto unparsed;
 		}
 
 		if (ip->version != 6) {
+			goto unparsed;
+		}
+
+		struct ipv6_l4_info l4 = {};
+		parse_ipv6_l4(skb, ip, &l4);
+		if (l4.protocol == NPA_IPPROTO_ICMPV6) {
 			return BPF_OK;
 		}
-
-		//ICMPv6 - Neighbor Discovery Packets
-		if (ip->nexthdr == 58) {
-		    return BPF_OK;
-		}
-
-		// MLD is ICMPv6 carried behind a Hop-by-Hop (Router Alert) header
-		if (ip->nexthdr == 0) {
-			struct ipv6_opt_hdr *hbh = data + sizeof(*ip);
-			if ((void *)(hbh + 1) <= data_end && hbh->nexthdr == 58) {
-				return BPF_OK;
-			}
-		}
-
-		switch (ip->nexthdr) {
-			case IPPROTO_TCP:
-				if (data + sizeof(*ip) + sizeof(*l4_tcp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_tcp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_tcp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_tcp_hdr->dest) & 0xFF00) >> 8));
-				break;
-			case IPPROTO_UDP:
-				if (data + sizeof(*ip) + sizeof(*l4_udp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_udp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_udp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_udp_hdr->dest) & 0xFF00) >> 8));
-				break;
-			case IPPROTO_SCTP:
-				if (data + sizeof(*ip) + sizeof(*l4_sctp_hdr) > data_end) {
-					return BPF_OK;
-				}
-				l4_src_port = (((((unsigned short)(l4_sctp_hdr->source) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->source) & 0xFF00) >> 8));
-				l4_dst_port = (((((unsigned short)(l4_sctp_hdr->dest) & 0xFF)) << 8) | (((unsigned short)(l4_sctp_hdr->dest) & 0xFF00) >> 8));
-				break;
-		}
+		__u8 l4_proto = l4.protocol;
+		l4_src_port = l4.src_port;
+		l4_dst_port = l4.dst_port;
+		is_tcp_syn = ipv6_l4_is_tcp_syn(&l4);
 
 		trie_key.prefix_len = 128;
 		//Fill the IP Key to be used for lookup
@@ -402,7 +407,7 @@ int handle_ingress(struct __sk_buff *skb)
 		flow_key.daddr = ip->daddr;
 		flow_key.src_port = l4_src_port;
 		flow_key.dest_port = l4_dst_port;
-		flow_key.protocol = ip->nexthdr;
+		flow_key.protocol = l4_proto;
 		flow_key.owner_addr = ip->daddr;
 		// ifindex scopes conntrack entries to this pod's veth, preventing cross-pod poisoning
 		flow_key.ifindex = skb->ifindex;
@@ -424,16 +429,16 @@ int handle_ingress(struct __sk_buff *skb)
 		if ((pst == NULL) || (clusterpolicy_pst == NULL)) {
 			evt.verdict = 0;
 			evt.tier = ERROR_TIER;
-			bpf_ringbuf_output(&policy_events, &evt, sizeof(evt), 0);
+			emit_deny_event(&evt);
+#ifdef NPA_CT_SHORTEN_ON_DENY
+			shorten_denied_syn_v6(skb);
+#endif
 			return BPF_DROP;
 		}
 
-		__u8 ct_pod_state_val = GET_CT_VAL(pst->state, clusterpolicy_pst->state);
+		__u8 ct_pod_state_val = GET_CT_VAL(clusterpolicy_pst->state, pst->state);
 
-		//Check if it's an existing flow
-		flow_val = bpf_map_lookup_elem(&aws_conntrack_map, &flow_key);
-
-		//Check if it's an existing flow
+		// Check if it's an existing flow
 		flow_val = (struct conntrack_value *)bpf_map_lookup_elem(&aws_conntrack_map, &flow_key);
 		if (flow_val != NULL) {
 			// If the pod state matches, allow the packet
@@ -451,7 +456,15 @@ int handle_ingress(struct __sk_buff *skb)
 				int ret = evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state);
 				if (ret == BPF_DROP) {
 					bpf_map_delete_elem(&aws_conntrack_map, &flow_key);
-					return BPF_DROP;
+#ifdef NPA_CT_SHORTEN_ON_DENY
+					// A SYN here, such as a retransmit of a flow the previous
+					// policy allowed, leaves the same unanswered entry as a new
+					// flow. Entries of established flows are left alone.
+					shorten_denied_syn_v6(skb);
+#endif
+					// As for a new flow below: a deny drops, or answers a bare
+					// SYN with a RST.
+					return deny_verdict_v6(skb);
 				}
 				return BPF_OK;
 			}
@@ -462,23 +475,43 @@ int handle_ingress(struct __sk_buff *skb)
 		reverse_flow_key.daddr = ip->saddr;
 		reverse_flow_key.src_port =  l4_dst_port;
 		reverse_flow_key.dest_port =  l4_src_port;
-		reverse_flow_key.protocol = ip->nexthdr;
+		reverse_flow_key.protocol = l4_proto;
 		reverse_flow_key.owner_addr = ip->daddr;
 		reverse_flow_key.ifindex = skb->ifindex; // same veth for both directions in TC
 
 		//Check if it's a response packet
 		reverse_flow_val = (struct conntrack_value *)bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key);
-		if (reverse_flow_val != NULL) {
+		// A SYN without ACK opens a connection, so it is evaluated even when its
+		// reversed tuple is an allowed flow: the key has no direction or TCP state.
+		if (reverse_flow_val != NULL && !is_tcp_syn) {
 			// Stored in place through the map value pointer, as above.
 			reverse_flow_val->last_seen = bpf_ktime_get_ns();
 			return BPF_OK;
 		}
 
 		// If we reach here, it means it's a new flow or a non-matching response
-		return evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state);
+		int verdict = evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state);
+#ifdef NPA_CT_SHORTEN_ON_DENY
+		// A denied SYN leaves a kernel conntrack entry that is never answered.
+		// Skipped when the SYN hit a reverse flow: the kernel entry is the live connection's.
+		if (verdict == BPF_DROP && !bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key)) {
+			shorten_denied_syn_v6(skb);
+		}
+#endif
+		// A deny ends in today's silent drop or, for a bare TCP SYN with
+		// --enable-tcp-reset-on-deny, in a RST to the client.
+		if (verdict == BPF_DROP) {
+			return deny_verdict_v6(skb);
+		}
+		return verdict;
 	}
-	return BPF_OK;
+	if (ether->h_proto == NPA_ETH_P_ARP) {
+		return BPF_OK;
+	}
+
+unparsed:
+	return unparsed_l2_verdict(ingress_pod_state_map);
 }
 
-const volatile __u32 NPA_FILE_VERSION = 2;
+const volatile __u32 NPA_FILE_VERSION = 3;
 char _license[] SEC("license") = "GPL";

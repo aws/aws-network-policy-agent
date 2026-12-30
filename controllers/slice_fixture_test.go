@@ -17,7 +17,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -112,6 +111,23 @@ func (s sliceSpec) podEndpoints() []policyk8sawsv1.PodEndpoint {
 	return eps
 }
 
+// generatedSliceName models GenerateName for "<policy>-": the base is cut to 58 characters
+// before the 5-character suffix is appended.
+func generatedSliceName(policy, suffix string) string {
+	base := policy + "-"
+	if len(base) > 58 {
+		base = base[:58]
+	}
+	return base + suffix
+}
+
+// longPolicyNames returns two distinct 58-character policy names that differ only in their
+// last character, so their slice names differ only right before the generated suffix.
+func longPolicyNames() (string, string) {
+	return "payments-api-allow-ingress-from-frontend-and-monitoring-v2",
+		"payments-api-allow-ingress-from-frontend-and-monitoring-v3"
+}
+
 func identifierOf(podName string) string {
 	return utils.GetPodIdentifier(podName, fixtureNamespace)
 }
@@ -147,10 +163,13 @@ func prioritiesOf(rules []fwrp.EbpfFirewallRules) []int {
 // ---------------------------------------------------------------------------
 
 type cpeFixture struct {
-	t     *testing.T
-	r     *ClusterPolicyEndpointsReconciler
-	bpf   *ebpf.MockBpfClient
-	store map[string]policyk8sawsv1.ClusterPolicyEndpoint
+	t      *testing.T
+	r      *ClusterPolicyEndpointsReconciler
+	client client.Client
+	bpf    *ebpf.MockBpfClient
+	store  map[string]policyk8sawsv1.ClusterPolicyEndpoint
+	// sliceParents outlives store so a deleted slice's last parent is still known
+	sliceParents map[string]string
 	// getErr makes Get fail for the named CPEs, modelling an API error while deriving rules.
 	getErr map[string]error
 }
@@ -162,10 +181,12 @@ func newCPEFixture(t *testing.T) *cpeFixture {
 
 	mockClient := mock_client.NewMockClient(ctrl)
 	fx := &cpeFixture{
-		t:     t,
-		bpf:   &ebpf.MockBpfClient{},
-		store: map[string]policyk8sawsv1.ClusterPolicyEndpoint{},
+		t:            t,
+		bpf:          &ebpf.MockBpfClient{},
+		store:        map[string]policyk8sawsv1.ClusterPolicyEndpoint{},
+		sliceParents: map[string]string{},
 	}
+	fx.client = mockClient
 	fx.r = NewClusterPolicyEndpointsReconciler(mockClient, fixtureNodeIP, fx.bpf)
 
 	mockClient.EXPECT().
@@ -199,6 +220,7 @@ func newCPEFixture(t *testing.T) *cpeFixture {
 func (fx *cpeFixture) setSlices(specs ...sliceSpec) {
 	fx.store = map[string]policyk8sawsv1.ClusterPolicyEndpoint{}
 	for _, s := range specs {
+		fx.sliceParents[s.name] = s.parent
 		ingress := make([]policyk8sawsv1.ClusterEndpointInfo, 0, len(s.ingress))
 		for _, r := range s.ingress {
 			ingress = append(ingress, policyk8sawsv1.ClusterEndpointInfo{
@@ -234,6 +256,17 @@ func (fx *cpeFixture) deleteSlice(name string) {
 	delete(fx.store, name)
 }
 
+// markDeleting sets a DeletionTimestamp on a slice that is still listed, modelling a delete
+// held open by a finalizer, so the next reconcile takes the cleanup path.
+func (fx *cpeFixture) markDeleting(name string) {
+	fx.t.Helper()
+	cpe, ok := fx.store[name]
+	require.True(fx.t, ok, "markDeleting: %s is not in the store", name)
+	now := metav1.Now()
+	cpe.DeletionTimestamp = &now
+	fx.store[name] = cpe
+}
+
 // reconcileAll reconciles every slice currently present, which is how the agent reaches
 // steady state after a restart or a policy create.
 func (fx *cpeFixture) reconcileAll() {
@@ -253,11 +286,15 @@ func (fx *cpeFixture) sliceNames() []string {
 }
 
 func (fx *cpeFixture) identifierSlices(podIdentifier string) []string {
+	return refNames(fx.identifierRefs(podIdentifier))
+}
+
+func (fx *cpeFixture) identifierRefs(podIdentifier string) []utils.PolicyEndpointRef {
 	v, ok := fx.r.podIdentifierToClusterPolicyEndpointMap.Load(podIdentifier)
 	if !ok {
 		return nil
 	}
-	return v.([]string)
+	return v.([]utils.PolicyEndpointRef)
 }
 
 // parentIdentifiers reports the identifiers the reconciler believes the parent policy
@@ -276,12 +313,21 @@ func (fx *cpeFixture) reconcile(name string) error {
 	return fx.r.reconcileClusterPolicyEndpoint(context.TODO(), &cpe)
 }
 
-// reconcileDeleted drives the cleanup path the agent takes when a slice is gone from the
-// API server.
-func (fx *cpeFixture) reconcileDeleted(name string) error {
-	return fx.r.cleanUpClusterPolicyEndpoint(context.TODO(), controllerruntime.Request{
-		NamespacedName: types.NamespacedName{Name: name},
-	})
+// reconcileDeleted reconciles a slice that is gone from the API server, or, after
+// markDeleting, one whose deletion is in progress.
+func (fx *cpeFixture) reconcileDeleted(name string) error { return fx.reconcileEvent(name) }
+
+// reconcileEvent reconciles a slice under its last parent through the entry point a watch event uses.
+func (fx *cpeFixture) reconcileEvent(name string) error {
+	return fx.reconcileUnder(name, fx.sliceParents[name])
+}
+
+func (fx *cpeFixture) reconcileUnder(name, parent string) error {
+	return fx.r.reconcile(context.TODO(), cpeRequest(name, parent))
+}
+
+func cpeRequest(name, parent string) EndpointRequest {
+	return EndpointRequest{Endpoint: types.NamespacedName{Name: name}, Parent: parent}
 }
 
 // detachContext models the identifier's last local pod leaving the node: DeleteBPFProbes
@@ -321,10 +367,14 @@ func (fx *cpeFixture) assertClusterPolicyRulesCleared(podIdentifier string) {
 }
 
 func (fx *cpeFixture) clusterPolicyState(podIdentifier string) (int, bool) {
-	state, ok := fx.bpf.PodStateByIdentifier[ebpf.PodStateKey{
-		PodIdentifier: podIdentifier,
-		MapKey:        ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY,
-	}]
+	k := ebpf.PodStateKey{PodIdentifier: podIdentifier, MapKey: ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY}
+	state, ok := fx.bpf.IngressCpPodStateByIdentifier[k]
+	return state, ok
+}
+
+func (fx *cpeFixture) clusterPolicyEgressState(podIdentifier string) (int, bool) {
+	k := ebpf.PodStateKey{PodIdentifier: podIdentifier, MapKey: ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY}
+	state, ok := fx.bpf.EgressCpPodStateByIdentifier[k]
 	return state, ok
 }
 
@@ -351,13 +401,19 @@ func (fx *cpeFixture) assertIdentifierAbsent(podIdentifier string) {
 // ---------------------------------------------------------------------------
 
 type peFixture struct {
-	t   *testing.T
-	r   *PolicyEndpointsReconciler
-	bpf *ebpf.MockBpfClient
+	t      *testing.T
+	r      *PolicyEndpointsReconciler
+	client client.Client
+	bpf    *ebpf.MockBpfClient
 	// store is the API server's contents; sliceNamespaces outlives it so a slice's
 	// namespace is still resolvable after deleteSlice removes the object.
 	store           map[string]policyk8sawsv1.PolicyEndpoint
 	sliceNamespaces map[string]string
+	// getErr makes Get fail for the named PEs, modelling an API error while deriving rules.
+	getErr       map[string]error
+	listErr      error
+	listHook     func()
+	sliceParents map[string]string
 }
 
 func newPEFixture(t *testing.T) *peFixture {
@@ -371,12 +427,20 @@ func newPEFixture(t *testing.T) *peFixture {
 		bpf:             &ebpf.MockBpfClient{},
 		store:           map[string]policyk8sawsv1.PolicyEndpoint{},
 		sliceNamespaces: map[string]string{},
+		sliceParents:    map[string]string{},
 	}
-	fx.r = NewPolicyEndpointsReconciler(mockClient, fixtureNodeIP, fx.bpf, false)
+	fx.client = mockClient
+	fx.r = NewPolicyEndpointsReconciler(mockClient, fixtureNodeIP, fx.bpf)
 
 	mockClient.EXPECT().
 		List(gomock.Any(), gomock.AssignableToTypeOf(&policyk8sawsv1.PolicyEndpointList{}), gomock.Any()).
 		DoAndReturn(func(_ context.Context, list *policyk8sawsv1.PolicyEndpointList, opts ...client.ListOption) error {
+			if fx.listHook != nil {
+				fx.listHook()
+			}
+			if fx.listErr != nil {
+				return fx.listErr
+			}
 			listOpts := &client.ListOptions{}
 			for _, o := range opts {
 				o.ApplyToList(listOpts)
@@ -395,6 +459,9 @@ func newPEFixture(t *testing.T) *peFixture {
 	mockClient.EXPECT().
 		Get(gomock.Any(), gomock.Any(), gomock.AssignableToTypeOf(&policyk8sawsv1.PolicyEndpoint{}), gomock.Any()).
 		DoAndReturn(func(_ context.Context, key types.NamespacedName, obj *policyk8sawsv1.PolicyEndpoint, _ ...client.GetOption) error {
+			if err := fx.getErr[key.Name]; err != nil {
+				return err
+			}
 			pe, ok := fx.store[key.Name]
 			if !ok || pe.Namespace != key.Namespace {
 				return apierrors.NewNotFound(schema.GroupResource{Resource: "policyendpoints"}, key.Name)
@@ -410,6 +477,7 @@ func (fx *peFixture) setSlices(specs ...sliceSpec) {
 	fx.store = map[string]policyk8sawsv1.PolicyEndpoint{}
 	for _, s := range specs {
 		fx.sliceNamespaces[s.name] = s.namespaceOrDefault()
+		fx.sliceParents[s.name] = s.parent
 		ingress := make([]policyk8sawsv1.EndpointInfo, 0, len(s.ingress))
 		for _, r := range s.ingress {
 			ingress = append(ingress, policyk8sawsv1.EndpointInfo{CIDR: policyk8sawsv1.NetworkAddress(r.cidr)})
@@ -434,6 +502,17 @@ func (fx *peFixture) deleteSlice(name string) {
 	delete(fx.store, name)
 }
 
+// markDeleting sets a DeletionTimestamp on a slice that is still listed, modelling a delete
+// held open by a finalizer, so the next reconcile takes the cleanup path.
+func (fx *peFixture) markDeleting(name string) {
+	fx.t.Helper()
+	pe, ok := fx.store[name]
+	require.True(fx.t, ok, "markDeleting: %s is not in the store", name)
+	now := metav1.Now()
+	pe.DeletionTimestamp = &now
+	fx.store[name] = pe
+}
+
 func (fx *peFixture) reconcileAll() {
 	fx.t.Helper()
 	for _, name := range fx.sliceNames() {
@@ -451,11 +530,15 @@ func (fx *peFixture) sliceNames() []string {
 }
 
 func (fx *peFixture) identifierSlices(podIdentifier string) []string {
+	return refNames(fx.identifierRefs(podIdentifier))
+}
+
+func (fx *peFixture) identifierRefs(podIdentifier string) []utils.PolicyEndpointRef {
 	v, ok := fx.r.podIdentifierToPolicyEndpointMap.Load(podIdentifier)
 	if !ok {
 		return nil
 	}
-	return v.([]string)
+	return v.([]utils.PolicyEndpointRef)
 }
 
 // assertRulesCleared requires an actual map write with an empty rule set, since an absent
@@ -468,14 +551,24 @@ func (fx *peFixture) assertRulesCleared(podIdentifier string) {
 }
 
 func (fx *peFixture) reconcile(name string) error {
+	fx.r.indexSeeded.Store(true)
 	pe := fx.store[name]
 	return fx.r.reconcilePolicyEndpoint(context.TODO(), &pe)
 }
 
-func (fx *peFixture) reconcileDeleted(name string) error {
-	return fx.r.cleanUpPolicyEndpoint(context.TODO(), controllerruntime.Request{
-		NamespacedName: types.NamespacedName{Name: name, Namespace: fx.sliceNamespaces[name]},
-	})
+func (fx *peFixture) reconcileDeleted(name string) error { return fx.reconcileEvent(name) }
+
+// reconcileEvent reconciles a slice under its last parent through the entry point a watch event uses.
+func (fx *peFixture) reconcileEvent(name string) error {
+	return fx.reconcileUnder(name, fx.sliceParents[name])
+}
+
+func (fx *peFixture) reconcileUnder(name, parent string) error {
+	return fx.r.reconcile(context.TODO(), fx.request(name, parent))
+}
+
+func (fx *peFixture) request(name, parent string) EndpointRequest {
+	return EndpointRequest{Endpoint: types.NamespacedName{Name: name, Namespace: fx.sliceNamespaces[name]}, Parent: parent}
 }
 
 // identifierIn is the identifier for a pod in a namespace other than the fixture default.
@@ -494,6 +587,30 @@ func (fx *peFixture) detachContext(podIdentifiers ...string) {
 
 func (fx *peFixture) reset() { fx.bpf.Reset() }
 
+func peRequestOf(pe *policyk8sawsv1.PolicyEndpoint) EndpointRequest {
+	return EndpointRequest{Endpoint: types.NamespacedName{Name: pe.Name, Namespace: pe.Namespace}, Parent: pe.Spec.PolicyRef.Name}
+}
+
+func refNames(refs []utils.PolicyEndpointRef) []string {
+	if refs == nil {
+		return nil
+	}
+	names := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		names = append(names, ref.Name)
+	}
+	return names
+}
+
+// refsOf builds the sorted entries a reconcile of parent records for the given slice names
+func refsOf(parent string, names ...string) []utils.PolicyEndpointRef {
+	refs := make([]utils.PolicyEndpointRef, 0, len(names))
+	for _, name := range names {
+		refs = append(refs, utils.PolicyEndpointRef{Name: name, Parent: parent})
+	}
+	return refs
+}
+
 func (fx *peFixture) ingressCIDRs(podIdentifier string) []string {
 	return cidrsOf(fx.bpf.IngressByIdentifier[podIdentifier])
 }
@@ -503,11 +620,34 @@ func (fx *peFixture) egressCIDRs(podIdentifier string) []string {
 }
 
 func (fx *peFixture) podState(podIdentifier string) (int, bool) {
-	state, ok := fx.bpf.PodStateByIdentifier[ebpf.PodStateKey{
-		PodIdentifier: podIdentifier,
-		MapKey:        ebpf.POD_STATE_MAP_KEY,
-	}]
+	// Return the ingress pod_state. With per-direction writes, ingress is written first
+	// and represents whether the pod has any namespace-tier policies applied. Use
+	// IngressPodStateByIdentifier when available (populated by the per-direction writes);
+	// fall back to PodStateByIdentifier for paths that still use combined writes.
+	k := ebpf.PodStateKey{PodIdentifier: podIdentifier, MapKey: ebpf.POD_STATE_MAP_KEY}
+	if state, ok := fx.bpf.IngressPodStateByIdentifier[k]; ok {
+		return state, true
+	}
+	state, ok := fx.bpf.PodStateByIdentifier[k]
 	return state, ok
+}
+
+// podStateActive returns POLICIES_APPLIED if any direction is POLICIES_APPLIED, so tests
+// that only care whether the pod has active policies can check without picking a direction.
+func (fx *peFixture) podStateActive(podIdentifier string) (int, bool) {
+	k := ebpf.PodStateKey{PodIdentifier: podIdentifier, MapKey: ebpf.POD_STATE_MAP_KEY}
+	iState, iOK := fx.bpf.IngressPodStateByIdentifier[k]
+	eState, eOK := fx.bpf.EgressPodStateByIdentifier[k]
+	if iOK && eOK {
+		if iState == ebpf.POLICIES_APPLIED || eState == ebpf.POLICIES_APPLIED {
+			return ebpf.POLICIES_APPLIED, true
+		}
+		if iState < eState {
+			return iState, true
+		}
+		return eState, true
+	}
+	return fx.podState(podIdentifier)
 }
 
 // clusterTierState reads the cluster-policy half of the pod-state map. The namespaced

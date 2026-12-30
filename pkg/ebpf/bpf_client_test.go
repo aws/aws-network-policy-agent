@@ -1,9 +1,14 @@
 package ebpf
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
+	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -21,13 +26,30 @@ import (
 	"github.com/aws/aws-network-policy-agent/api/v1alpha1"
 	fwrp "github.com/aws/aws-network-policy-agent/pkg/fwruleprocessor"
 	"github.com/aws/aws-network-policy-agent/pkg/utils"
+	"github.com/aws/aws-network-policy-agent/pkg/utils/cp"
 	"github.com/golang/mock/gomock"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+
 	// "unsafe"
+	"unsafe"
 )
+
+// mapsForDirection returns a BpfData with the three maps required by
+// loadBPFProgram for the given direction.
+func mapsForDirection(direction string, progFD int) goelf.BpfData {
+	names := utils.NamespacedBPFMapsForDirection(direction)
+	maps := make(map[string]goebpfmaps.BpfMap, len(names))
+	for i, name := range names {
+		maps[name] = goebpfmaps.BpfMap{MapFD: uint32(100 + i)}
+	}
+	return goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgFD: progFD}, Maps: maps}
+}
 
 func TestBpfClient_IsEBPFProbeAttached(t *testing.T) {
 	ingressProgFD, egressProgFD := 12, 13
@@ -125,54 +147,185 @@ func TestBpfClient_IsEBPFProbeAttached_NoCollisionAcrossPods(t *testing.T) {
 }
 
 func TestLoadBPFProgram(t *testing.T) {
-	pinPath := utils.GetBPFPinPathFromPodIdentifier("test-abcd", "ingress")
+	const podID = "test-abcd"
+	ingressPinPath := utils.GetBPFPinPathFromPodIdentifier(podID, "ingress")
+	egressPinPath := utils.GetBPFPinPathFromPodIdentifier(podID, "egress")
+
+	ingressMaps := map[string]goebpfmaps.BpfMap{
+		utils.TC_INGRESS_MAP:                {MapFD: 100},
+		utils.TC_CLUSTER_POLICY_INGRESS_MAP: {MapFD: 102},
+		utils.TC_INGRESS_POD_STATE_MAP:      {MapFD: 104},
+	}
+	egressMaps := map[string]goebpfmaps.BpfMap{
+		utils.TC_EGRESS_MAP:                {MapFD: 200},
+		utils.TC_CLUSTER_POLICY_EGRESS_MAP: {MapFD: 202},
+		utils.TC_EGRESS_POD_STATE_MAP:      {MapFD: 204},
+	}
+
+	// dropMap returns a copy of maps with one entry removed.
+	dropMap := func(src map[string]goebpfmaps.BpfMap, drop string) map[string]goebpfmaps.BpfMap {
+		m := make(map[string]goebpfmaps.BpfMap, len(src))
+		for k, v := range src {
+			if k != drop {
+				m[k] = v
+			}
+		}
+		return m
+	}
+
+	// allDirectionMaps is both ingress and egress maps combined; used in
+	// "succeeds with all maps" cases to show that extra maps do not cause failures.
+	allDirectionMaps := make(map[string]goebpfmaps.BpfMap, len(ingressMaps)+len(egressMaps))
+	for k, v := range ingressMaps {
+		allDirectionMaps[k] = v
+	}
+	for k, v := range egressMaps {
+		allDirectionMaps[k] = v
+	}
 
 	tests := []struct {
 		name       string
-		loadReturn map[string]goelf.BpfData
+		direction  string
+		pinPath    string
+		maps       map[string]goebpfmaps.BpfMap
+		progFD     int
 		wantErr    bool
 		wantProgFD int
 	}{
+		// --- success cases ---
 		{
-			name: "success with associated maps",
-			loadReturn: map[string]goelf.BpfData{
-				pinPath: {
-					Program: goebpfprogs.BpfProgram{ProgFD: 7},
-					Maps: map[string]goebpfmaps.BpfMap{
-						utils.TC_INGRESS_MAP:           {MapFD: 100},
-						utils.TC_INGRESS_POD_STATE_MAP: {MapFD: 101},
-					},
-				},
-			},
+			name:       "ingress succeeds with all maps present",
+			direction:  "ingress",
+			pinPath:    ingressPinPath,
+			maps:       allDirectionMaps, // both directions present — must not cause failure
+			progFD:     7,
 			wantErr:    false,
 			wantProgFD: 7,
 		},
 		{
-			name: "program loaded but no associated maps",
-			loadReturn: map[string]goelf.BpfData{
-				pinPath: {
-					Program: goebpfprogs.BpfProgram{ProgFD: 7},
-					Maps:    map[string]goebpfmaps.BpfMap{},
-				},
-			},
+			name:       "ingress succeeds without egress maps present",
+			direction:  "ingress",
+			pinPath:    ingressPinPath,
+			maps:       ingressMaps, // only ingress maps — must not cause failure
+			progFD:     7,
+			wantErr:    false,
+			wantProgFD: 7,
+		},
+		{
+			name:       "egress succeeds with all maps present",
+			direction:  "egress",
+			pinPath:    egressPinPath,
+			maps:       allDirectionMaps, // both directions present — must not cause failure
+			progFD:     7,
+			wantErr:    false,
+			wantProgFD: 7,
+		},
+		{
+			name:       "egress succeeds without ingress maps present",
+			direction:  "egress",
+			pinPath:    egressPinPath,
+			maps:       egressMaps, // only egress maps — must not cause failure
+			progFD:     7,
+			wantErr:    false,
+			wantProgFD: 7,
+		},
+		// --- ingress missing-map cases ---
+		{
+			name:      "ingress missing ingress_map",
+			direction: "ingress",
+			pinPath:   ingressPinPath,
+			maps:      dropMap(ingressMaps, utils.TC_INGRESS_MAP),
+			progFD:    7,
+			wantErr:   true,
+		},
+		{
+			name:      "ingress missing cp_ingress_map",
+			direction: "ingress",
+			pinPath:   ingressPinPath,
+			maps:      dropMap(ingressMaps, utils.TC_CLUSTER_POLICY_INGRESS_MAP),
+			progFD:    7,
+			wantErr:   true,
+		},
+		{
+			name:      "ingress missing ingress_pod_state_map",
+			direction: "ingress",
+			pinPath:   ingressPinPath,
+			maps:      dropMap(ingressMaps, utils.TC_INGRESS_POD_STATE_MAP),
+			progFD:    7,
+			wantErr:   true,
+		},
+		// --- egress missing-map cases ---
+		{
+			name:      "egress missing egress_map",
+			direction: "egress",
+			pinPath:   egressPinPath,
+			maps:      dropMap(egressMaps, utils.TC_EGRESS_MAP),
+			progFD:    7,
+			wantErr:   true,
+		},
+		{
+			name:      "egress missing cp_egress_map",
+			direction: "egress",
+			pinPath:   egressPinPath,
+			maps:      dropMap(egressMaps, utils.TC_CLUSTER_POLICY_EGRESS_MAP),
+			progFD:    7,
+			wantErr:   true,
+		},
+		{
+			name:      "egress missing egress_pod_state_map",
+			direction: "egress",
+			pinPath:   egressPinPath,
+			maps:      dropMap(egressMaps, utils.TC_EGRESS_POD_STATE_MAP),
+			progFD:    7,
+			wantErr:   true,
+		},
+		// --- zero-FD map entry (key present but SDK set MapFD to 0) ---
+		{
+			name:      "ingress map key present with zero FD",
+			direction: "ingress",
+			pinPath:   ingressPinPath,
+			maps: func() map[string]goebpfmaps.BpfMap {
+				m := make(map[string]goebpfmaps.BpfMap, len(ingressMaps))
+				for k, v := range ingressMaps {
+					m[k] = v
+				}
+				m[utils.TC_INGRESS_MAP] = goebpfmaps.BpfMap{MapFD: 0}
+				return m
+			}(),
+			progFD:  7,
 			wantErr: true,
 		},
 		{
-			name: "program loaded with invalid FD",
-			loadReturn: map[string]goelf.BpfData{
-				pinPath: {
-					Program: goebpfprogs.BpfProgram{ProgFD: 0},
-					Maps: map[string]goebpfmaps.BpfMap{
-						utils.TC_INGRESS_MAP: {MapFD: 100},
-					},
-				},
-			},
+			name:      "egress map key present with zero FD",
+			direction: "egress",
+			pinPath:   egressPinPath,
+			maps: func() map[string]goebpfmaps.BpfMap {
+				m := make(map[string]goebpfmaps.BpfMap, len(egressMaps))
+				for k, v := range egressMaps {
+					m[k] = v
+				}
+				m[utils.TC_EGRESS_MAP] = goebpfmaps.BpfMap{MapFD: 0}
+				return m
+			}(),
+			progFD:  7,
 			wantErr: true,
 		},
+		// --- pre-existing guards ---
 		{
-			name:       "no program data at pinPath",
-			loadReturn: map[string]goelf.BpfData{},
-			wantErr:    true,
+			name:      "program loaded but no associated maps",
+			direction: "ingress",
+			pinPath:   ingressPinPath,
+			maps:      map[string]goebpfmaps.BpfMap{},
+			progFD:    7,
+			wantErr:   true,
+		},
+		{
+			name:      "program loaded with invalid FD",
+			direction: "ingress",
+			pinPath:   ingressPinPath,
+			maps:      ingressMaps,
+			progFD:    0,
+			wantErr:   true,
 		},
 	}
 
@@ -181,15 +334,22 @@ func TestLoadBPFProgram(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 
+			recordBPFFS(t)
 			mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
-			testBpfClient := &bpfClient{
-				bpfSDKClient: mockBpfClient,
+			testBpfClient := &bpfClient{bpfSDKClient: mockBpfClient}
+
+			loadReturn := map[string]goelf.BpfData{
+				tt.pinPath: {
+					Program: goebpfprogs.BpfProgram{ProgFD: tt.progFD},
+					Maps:    tt.maps,
+				},
 			}
 
-			mockBpfClient.EXPECT().LoadBpfFile(gomock.Any(), gomock.Any()).Return(
-				tt.loadReturn, map[string]goebpfmaps.BpfMap{}, nil).Times(1)
+			mockBpfClient.EXPECT().LoadBpfFile(gomock.Any(), podID).Return(
+				loadReturn, map[string]goebpfmaps.BpfMap{}, nil,
+			).Times(1)
 
-			_, gotProgFD, gotErr := testBpfClient.loadBPFProgram("handle_ingress", "ingress", "test-abcd")
+			_, gotProgFD, gotErr := testBpfClient.loadBPFProgram("handle_"+tt.direction, tt.direction, podID)
 			if tt.wantErr {
 				assert.Error(t, gotErr)
 			} else {
@@ -198,6 +358,66 @@ func TestLoadBPFProgram(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLoadBPFProgram_RetryAfterPartialLoad verifies that a second load for the
+// same pod identifier succeeds after the first load returned a partial map set.
+// closeLoadedObjects must unpin the failed load's objects so they do not leak
+// or get recovered into a live context on restart.
+func TestLoadBPFProgram_RetryAfterPartialLoad(t *testing.T) {
+	const podID = "retry-pod"
+	ingressPinPath := utils.GetBPFPinPathFromPodIdentifier(podID, "ingress")
+
+	partialMaps := map[string]goebpfmaps.BpfMap{
+		utils.TC_INGRESS_MAP:                {MapFD: 100},
+		utils.TC_CLUSTER_POLICY_INGRESS_MAP: {MapFD: 102},
+		// TC_INGRESS_POD_STATE_MAP absent — triggers the missing-map error
+	}
+	fullMaps := map[string]goebpfmaps.BpfMap{
+		utils.TC_INGRESS_MAP:                {MapFD: 110},
+		utils.TC_CLUSTER_POLICY_INGRESS_MAP: {MapFD: 112},
+		utils.TC_INGRESS_POD_STATE_MAP:      {MapFD: 114},
+	}
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	bpffs := recordBPFFS(t)
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	testBpfClient := &bpfClient{bpfSDKClient: mockBpfClient}
+
+	gomock.InOrder(
+		// First call: partial map set — loadBPFProgram must clean up and return error.
+		// The SDK also reports the maps it created in loadedMaps; those must be
+		// unpinned too, or the retry would only pass because the mock returns a
+		// full map set regardless of cleanup.
+		mockBpfClient.EXPECT().LoadBpfFile(gomock.Any(), podID).Return(
+			map[string]goelf.BpfData{ingressPinPath: {Program: goebpfprogs.BpfProgram{ProgFD: 7}, Maps: partialMaps}},
+			partialMaps, nil,
+		),
+		// Second call: complete map set — must succeed.
+		mockBpfClient.EXPECT().LoadBpfFile(gomock.Any(), podID).Return(
+			map[string]goelf.BpfData{ingressPinPath: {Program: goebpfprogs.BpfProgram{ProgFD: 9}, Maps: fullMaps}},
+			map[string]goebpfmaps.BpfMap{}, nil,
+		),
+	)
+
+	// First load: expect error.
+	_, _, err := testBpfClient.loadBPFProgram("handle_ingress", "ingress", podID)
+	assert.Error(t, err, "first load with partial maps must fail")
+
+	// The failed load must have unpinned the program and every map it created.
+	wantUnpinned := []string{ingressPinPath}
+	for name := range partialMaps {
+		wantUnpinned = append(wantUnpinned, utils.GetBPFMapPinPath(podID, name))
+	}
+	assert.ElementsMatch(t, wantUnpinned, bpffs.unpinned,
+		"closeLoadedObjects must unpin the program and created maps after a partial-map failure")
+
+	// Second load: must succeed on the same pod identifier.
+	_, gotFD, err := testBpfClient.loadBPFProgram("handle_ingress", "ingress", podID)
+	assert.NoError(t, err, "second load after cleanup must succeed")
+	assert.Equal(t, 9, gotFD)
 }
 
 func TestBpfClient_UpdateEbpfMaps(t *testing.T) {
@@ -449,7 +669,7 @@ func TestBpfClient_AttacheBPFProbes(t *testing.T) {
 			podIdentifier:     "test-pod-skip",
 			numInterfaces:     0,
 			isMultiNICEnabled: true,
-			wantErr:           errors.New("Skipping probe attach: multiNIC enabled and interface count is unknown"),
+			wantErr:           ErrProbeAttachSkipped,
 			wantTCAttachCalls: 0,
 		},
 		{
@@ -467,8 +687,8 @@ func TestBpfClient_AttacheBPFProbes(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 		mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-		mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
-		mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 
 		mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
 		mockBpfClient.EXPECT().LoadBpfFile(gomock.Any(), gomock.Any()).AnyTimes()
@@ -499,8 +719,8 @@ func TestBpfClient_AttacheBPFProbes(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 			mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-			mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), gomock.Any(), gomock.Any()).Times(tt.wantTCAttachCalls / 2)
-			mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), gomock.Any(), gomock.Any()).Times(tt.wantTCAttachCalls / 2)
+			mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), gomock.Any(), gomock.Any()).Times(tt.wantTCAttachCalls / 2)
+			mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), gomock.Any(), gomock.Any()).Times(tt.wantTCAttachCalls / 2)
 
 			mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
 			mockBpfClient.EXPECT().LoadBpfFile(gomock.Any(), gomock.Any()).AnyTimes()
@@ -530,7 +750,7 @@ func TestBpfClient_AttacheBPFProbes(t *testing.T) {
 			}
 
 			_, gotError := testBpfClient.AttacheBPFProbes(tt.testPod, tt.podIdentifier, tt.numInterfaces, false)
-			assert.Equal(t, tt.wantErr, gotError)
+			assert.ErrorIs(t, gotError, tt.wantErr)
 		})
 	}
 }
@@ -826,7 +1046,7 @@ func TestBpfClient_getInterfaceCountForPod(t *testing.T) {
 			providedCount:     0,
 			isMultiNICEnabled: true,
 			wantCount:         0,
-			wantErr:           errors.New("Skipping probe attach: multiNIC enabled and interface count is unknown"),
+			wantErr:           ErrProbeAttachSkipped,
 		},
 	}
 
@@ -843,7 +1063,7 @@ func TestBpfClient_getInterfaceCountForPod(t *testing.T) {
 
 			gotCount, gotErr := testBpfClient.getInterfaceCountForPod(testPod, "test-pod-id", tt.providedCount)
 			assert.Equal(t, tt.wantCount, gotCount)
-			assert.Equal(t, tt.wantErr, gotErr)
+			assert.ErrorIs(t, gotErr, tt.wantErr)
 		})
 	}
 }
@@ -859,37 +1079,25 @@ func TestBpfClient_AttacheBPFProbes_MultipleInterfacesFlow(t *testing.T) {
 	defer ctrl.Finish()
 
 	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-	mockTCClient.EXPECT().TCIngressAttach("mockedveth0", gomock.Any(), gomock.Any()).Times(1)
-	mockTCClient.EXPECT().TCEgressAttach("mockedveth0", gomock.Any(), gomock.Any()).Times(1)
-	mockTCClient.EXPECT().TCIngressAttach("mockedveth1", gomock.Any(), gomock.Any()).Times(1)
-	mockTCClient.EXPECT().TCEgressAttach("mockedveth1", gomock.Any(), gomock.Any()).Times(1)
+	mockTCClient.EXPECT().TCIngressReplace("mockedveth0", gomock.Any(), gomock.Any()).Times(1)
+	mockTCClient.EXPECT().TCEgressReplace("mockedveth0", gomock.Any(), gomock.Any()).Times(1)
+	mockTCClient.EXPECT().TCIngressReplace("mockedveth1", gomock.Any(), gomock.Any()).Times(1)
+	mockTCClient.EXPECT().TCEgressReplace("mockedveth1", gomock.Any(), gomock.Any()).Times(1)
 
 	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	ingressMaps := mapsForDirection("ingress", 10)
+	ingressMaps.Maps[utils.TC_INGRESS_MAP] = goebpfmaps.BpfMap{MapFD: 100}
+	ingressMaps.Maps[utils.TC_INGRESS_POD_STATE_MAP] = goebpfmaps.BpfMap{MapFD: 101}
 	mockBpfClient.EXPECT().LoadBpfFile(gomock.Any(), gomock.Any()).Return(
-		map[string]goelf.BpfData{
-			"/sys/fs/bpf/globals/aws/programs/multi-nic-pod-default_handle_ingress": {
-				Program: goebpfprogs.BpfProgram{ProgFD: 10},
-				Maps: map[string]goebpfmaps.BpfMap{
-					utils.TC_INGRESS_MAP:           {MapFD: 100},
-					utils.TC_INGRESS_POD_STATE_MAP: {MapFD: 101},
-				},
-			},
-		},
-		map[string]goebpfmaps.BpfMap{},
-		nil,
+		map[string]goelf.BpfData{"/sys/fs/bpf/globals/aws/programs/multi-nic-pod-default_handle_ingress": ingressMaps},
+		map[string]goebpfmaps.BpfMap{}, nil,
 	).Times(1)
+	egressMaps := mapsForDirection("egress", 11)
+	egressMaps.Maps[utils.TC_EGRESS_MAP] = goebpfmaps.BpfMap{MapFD: 110}
+	egressMaps.Maps[utils.TC_EGRESS_POD_STATE_MAP] = goebpfmaps.BpfMap{MapFD: 111}
 	mockBpfClient.EXPECT().LoadBpfFile(gomock.Any(), gomock.Any()).Return(
-		map[string]goelf.BpfData{
-			"/sys/fs/bpf/globals/aws/programs/multi-nic-pod-default_handle_egress": {
-				Program: goebpfprogs.BpfProgram{ProgFD: 11},
-				Maps: map[string]goebpfmaps.BpfMap{
-					utils.TC_EGRESS_MAP:           {MapFD: 110},
-					utils.TC_EGRESS_POD_STATE_MAP: {MapFD: 111},
-				},
-			},
-		},
-		map[string]goebpfmaps.BpfMap{},
-		nil,
+		map[string]goelf.BpfData{"/sys/fs/bpf/globals/aws/programs/multi-nic-pod-default_handle_egress": egressMaps},
+		map[string]goebpfmaps.BpfMap{}, nil,
 	).Times(1)
 
 	testBpfClient := &bpfClient{
@@ -1103,8 +1311,8 @@ func TestAttacheBPFProbes_SkipsDeletedPod(t *testing.T) {
 	defer ctrl.Finish()
 
 	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-	mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
-	mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
 	testBpfClient := &bpfClient{
 		deletedPods: new(sync.Map),
@@ -1123,8 +1331,8 @@ func TestAttacheBPFProbes_ConfirmedLiveClearsDeletedMarker(t *testing.T) {
 	defer ctrl.Finish()
 
 	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-	mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), gomock.Any(), gomock.Any()).Times(1)
-	mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), gomock.Any(), gomock.Any()).Times(1)
+	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), gomock.Any(), gomock.Any()).Times(1)
+	mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), gomock.Any(), gomock.Any()).Times(1)
 
 	mockBpfSDK := mock_bpfclient.NewMockBpfSDKClient(ctrl)
 	mockBpfSDK.EXPECT().LoadBpfFile(gomock.Any(), gomock.Any()).AnyTimes()
@@ -1373,8 +1581,8 @@ func TestBpfClient_AttacheBPFProbes_WaitsForInProgressDelete(t *testing.T) {
 	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
 	mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), gomock.Any()).Times(0)
 	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-	mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
-	mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
 
@@ -1429,20 +1637,14 @@ func TestBpfClient_AttacheBPFProbes_ReportsFreshLoadAfterLastPodDeleted(t *testi
 
 	ingressPinPath := utils.GetBPFPinPathFromPodIdentifier(podIdentifier, "ingress")
 	egressPinPath := utils.GetBPFPinPathFromPodIdentifier(podIdentifier, "egress")
-	loaded := func(pinPath string, progFD int) map[string]goelf.BpfData {
-		return map[string]goelf.BpfData{pinPath: {
-			Program: goebpfprogs.BpfProgram{ProgFD: progFD},
-			Maps:    map[string]goebpfmaps.BpfMap{"m": {MapID: uint32(progFD)}},
-		}}
-	}
 	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
 	gomock.InOrder(
-		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(loaded(ingressPinPath, 7), nil, nil),
-		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(loaded(egressPinPath, 9), nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(map[string]goelf.BpfData{ingressPinPath: mapsForDirection("ingress", 7)}, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(map[string]goelf.BpfData{egressPinPath: mapsForDirection("egress", 9)}, nil, nil),
 	)
 	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-	mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), 7, gomock.Any()).Return(nil)
-	mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), 9, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), 7, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
 	origGetHostVethName := utils.GetHostVethName
@@ -1455,8 +1657,8 @@ func TestBpfClient_AttacheBPFProbes_ReportsFreshLoadAfterLastPodDeleted(t *testi
 
 	// A second pod of the identifier reuses the programs.
 	otherPod := types.NamespacedName{Name: "ds-other", Namespace: "ns"}
-	mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), 7, gomock.Any()).Return(nil)
-	mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), 9, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), 7, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil)
 	first, err = client.AttacheBPFProbes(otherPod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
 	assert.NoError(t, err)
 	assert.False(t, first)
@@ -1516,18 +1718,17 @@ func TestBpfClient_ReAttachEbpfProbes_ReleasesPodIdentifierLocks(t *testing.T) {
 
 	notAMap := disposableFD(t)
 	defer syscall.Close(notAMap)
-	loaded := func(pinPath string, progFD int, podStateMap string) map[string]goelf.BpfData {
-		return map[string]goelf.BpfData{pinPath: {
-			Program: goebpfprogs.BpfProgram{ProgFD: progFD},
-			Maps:    map[string]goebpfmaps.BpfMap{podStateMap: {MapFD: uint32(notAMap)}},
-		}}
+	loaded := func(direction, pinPath string, progFD int, podStateMap string) map[string]goelf.BpfData {
+		d := mapsForDirection(direction, progFD)
+		d.Maps[podStateMap] = goebpfmaps.BpfMap{MapFD: uint32(notAMap)}
+		return map[string]goelf.BpfData{pinPath: d}
 	}
 	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
-	mockSDKClient.EXPECT().LoadBpfFile(client.ingressBinary, podIdentifier).Return(loaded(ingressPinPath, 7, utils.TC_INGRESS_POD_STATE_MAP), nil, nil)
-	mockSDKClient.EXPECT().LoadBpfFile(client.egressBinary, podIdentifier).Return(loaded(egressPinPath, 9, utils.TC_EGRESS_POD_STATE_MAP), nil, nil)
+	mockSDKClient.EXPECT().LoadBpfFile(client.ingressBinary, podIdentifier).Return(loaded("ingress", ingressPinPath, 7, utils.TC_INGRESS_POD_STATE_MAP), nil, nil)
+	mockSDKClient.EXPECT().LoadBpfFile(client.egressBinary, podIdentifier).Return(loaded("egress", egressPinPath, 9, utils.TC_EGRESS_POD_STATE_MAP), nil, nil)
 	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-	mockTCClient.EXPECT().TCEgressAttach("eni1", 7, gomock.Any()).Return(nil)
-	mockTCClient.EXPECT().TCIngressAttach("eni1", 9, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCEgressReplace("eni1", 7, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace("eni1", 9, gomock.Any()).Return(nil)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
 
@@ -1566,10 +1767,7 @@ func TestBpfClient_AttacheBPFProbes_ConfirmedLiveAttachSurvivesConcurrentDelete(
 	podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
 	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
 	loaded := func(direction string, progFD int) map[string]goelf.BpfData {
-		return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): {
-			Program: goebpfprogs.BpfProgram{ProgFD: progFD},
-			Maps:    map[string]goebpfmaps.BpfMap{"m": {MapID: uint32(progFD)}},
-		}}
+		return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): mapsForDirection(direction, progFD)}
 	}
 	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
 	gomock.InOrder(
@@ -1577,8 +1775,8 @@ func TestBpfClient_AttacheBPFProbes_ConfirmedLiveAttachSurvivesConcurrentDelete(
 		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(loaded("egress", 9), nil, nil),
 	)
 	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-	mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), 7, gomock.Any()).Return(nil)
-	mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), 9, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), 7, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
 	origGetHostVethName := utils.GetHostVethName
@@ -1616,10 +1814,7 @@ func TestBpfClient_AttacheBPFProbes_OnlyTheLoadingAttachIsFirstPod(t *testing.T)
 	defer ctrl.Finish()
 	podIdentifier := utils.GetPodIdentifier("app-b", "ns")
 	loaded := func(direction string, progFD int) map[string]goelf.BpfData {
-		return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): {
-			Program: goebpfprogs.BpfProgram{ProgFD: progFD},
-			Maps:    map[string]goebpfmaps.BpfMap{"m": {MapID: uint32(progFD)}},
-		}}
+		return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): mapsForDirection(direction, progFD)}
 	}
 	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
 	gomock.InOrder(
@@ -1627,8 +1822,8 @@ func TestBpfClient_AttacheBPFProbes_OnlyTheLoadingAttachIsFirstPod(t *testing.T)
 		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(loaded("egress", 9), nil, nil),
 	)
 	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-	mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), 7, gomock.Any()).Return(nil).Times(2)
-	mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), 9, gomock.Any()).Return(nil).Times(2)
+	mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), 7, gomock.Any()).Return(nil).Times(2)
+	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil).Times(2)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
 	origGetHostVethName := utils.GetHostVethName
@@ -1660,10 +1855,7 @@ func TestBpfClient_AttacheBPFProbes_FirstPodDecidedAfterConcurrentDelete(t *test
 	seedLastPodOfIdentifier(t, client, podIdentifier, utils.GetPodNamespacedName(oldPod.Name, oldPod.Namespace), 100, 101)
 
 	loaded := func(direction string, progFD int) map[string]goelf.BpfData {
-		return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): {
-			Program: goebpfprogs.BpfProgram{ProgFD: progFD},
-			Maps:    map[string]goebpfmaps.BpfMap{"m": {MapID: uint32(progFD)}},
-		}}
+		return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): mapsForDirection(direction, progFD)}
 	}
 	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
 	gomock.InOrder(
@@ -1671,8 +1863,8 @@ func TestBpfClient_AttacheBPFProbes_FirstPodDecidedAfterConcurrentDelete(t *test
 		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(loaded("egress", 9), nil, nil),
 	)
 	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-	mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), 7, gomock.Any()).Return(nil)
-	mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), 9, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), 7, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
 	origGetHostVethName := utils.GetHostVethName
@@ -1708,10 +1900,7 @@ func TestBpfClient_AttacheBPFProbes_ConcurrentSiblingsLoadProgramsOnce(t *testin
 	defer ctrl.Finish()
 	podIdentifier := utils.GetPodIdentifier("app-b", "ns")
 	loaded := func(direction string, progFD int) map[string]goelf.BpfData {
-		return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): {
-			Program: goebpfprogs.BpfProgram{ProgFD: progFD},
-			Maps:    map[string]goebpfmaps.BpfMap{"m": {MapID: uint32(progFD)}},
-		}}
+		return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): mapsForDirection(direction, progFD)}
 	}
 	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
 	gomock.InOrder(
@@ -1719,8 +1908,8 @@ func TestBpfClient_AttacheBPFProbes_ConcurrentSiblingsLoadProgramsOnce(t *testin
 		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(loaded("egress", 9), nil, nil),
 	)
 	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
-	mockTCClient.EXPECT().TCEgressAttach(gomock.Any(), 7, gomock.Any()).Return(nil).Times(2)
-	mockTCClient.EXPECT().TCIngressAttach(gomock.Any(), 9, gomock.Any()).Return(nil).Times(2)
+	mockTCClient.EXPECT().TCEgressReplace(gomock.Any(), 7, gomock.Any()).Return(nil).Times(2)
+	mockTCClient.EXPECT().TCIngressReplace(gomock.Any(), 9, gomock.Any()).Return(nil).Times(2)
 	client.bpfSDKClient = mockSDKClient
 	client.bpfTCClient = mockTCClient
 	origGetHostVethName := utils.GetHostVethName
@@ -1766,4 +1955,1532 @@ func TestBpfClient_AttacheBPFProbes_DeletedPodSkipsWithoutWaitingForLock(t *test
 	case <-time.After(time.Second):
 		t.Fatal("reconciler attach of a deleted pod waited for the identifier lock")
 	}
+}
+
+// probeErrorCount returns the LoadBpfFile-CtDenyProbe error count.
+func probeErrorCount(t *testing.T) float64 {
+	t.Helper()
+	var m dto.Metric
+	assert.NoError(t, sdkAPIErr.WithLabelValues("LoadBpfFile-CtDenyProbe").Write(&m))
+	return m.GetCounter().GetValue()
+}
+
+// recordClosedFDs replaces closeFD for the test and returns the closed FDs.
+func recordClosedFDs(t *testing.T) *[]int {
+	t.Helper()
+	var closed []int
+	saved := closeFD
+	closeFD = func(fd int) error {
+		closed = append(closed, fd)
+		return nil
+	}
+	t.Cleanup(func() { closeFD = saved })
+	return &closed
+}
+
+func TestChooseIngressBinary(t *testing.T) {
+	// Distinct fake FDs, only so the test can tell which FDs the probe
+	// closed. Nothing is opened: the SDK is mocked and closeFD records.
+	globalMaps := map[string]goebpfmaps.BpfMap{
+		CONNTRACK_MAP_PIN_PATH:                {MapFD: 50},
+		POLICY_EVENTS_MAP_PIN_PATH:            {MapFD: 51},
+		TC_CONFIG_MAP_PIN_PATH:                {MapFD: 52},
+		TCP_RESET_PENDING_MAP_PIN_PATH:        {MapFD: 53},
+		POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH: {MapFD: 54},
+	}
+	// What an agent from before the shared TC maps leaves on the node.
+	eventsMapsOnly := map[string]goebpfmaps.BpfMap{
+		CONNTRACK_MAP_PIN_PATH:     {MapFD: 50},
+		POLICY_EVENTS_MAP_PIN_PATH: {MapFD: 51},
+	}
+	probeLoaded := map[string]goelf.BpfData{
+		"/sys/fs/bpf/globals/aws/programs/CTDENYPROBE_handle_ingress": {
+			Program: goebpfprogs.BpfProgram{ProgFD: 60},
+			Maps:    map[string]goebpfmaps.BpfMap{utils.TC_INGRESS_MAP: {MapFD: 61}},
+		},
+	}
+	probeMaps := map[string]goebpfmaps.BpfMap{utils.TC_INGRESS_MAP: {MapFD: 61}, utils.TC_INGRESS_POD_STATE_MAP: {MapFD: 62}}
+
+	tests := []struct {
+		name           string
+		enableIPv6     bool
+		eventsChanged  bool
+		kfuncErr       error
+		globalMaps     map[string]goebpfmaps.BpfMap
+		probeErr       error
+		wantBinary     string
+		wantProbeLater bool
+		wantProbe      bool
+		wantClosed     []int
+		wantProbeError float64
+	}{
+		{
+			name:       "kfuncs missing: regular, no probe",
+			kfuncErr:   errors.New(`kfunc "bpf_skb_ct_lookup" not found in kernel BTF`),
+			wantBinary: TC_INGRESS_BINARY,
+		},
+		{
+			name:       "probe loads: ct-deny",
+			globalMaps: globalMaps,
+			wantBinary: TC_INGRESS_CT_DENY_BINARY,
+			wantProbe:  true,
+			wantClosed: []int{60, 61, 62},
+		},
+		{
+			name:       "probe loads, IPv6: ct-deny",
+			enableIPv6: true,
+			globalMaps: globalMaps,
+			wantBinary: TC_V6_INGRESS_CT_DENY_BINARY,
+			wantProbe:  true,
+			wantClosed: []int{60, 61, 62},
+		},
+		{
+			name:           "probe fails: regular, counted",
+			globalMaps:     globalMaps,
+			probeErr:       errors.New("failed to Load the prog: permission denied"),
+			wantBinary:     TC_INGRESS_BINARY,
+			wantProbe:      true,
+			wantClosed:     nil,
+			wantProbeError: 1,
+		},
+		{
+			name:           "no global maps yet: probe later",
+			wantBinary:     TC_INGRESS_CT_DENY_BINARY,
+			wantProbeLater: true,
+		},
+		{
+			// The probe would fail to relocate against the missing maps.
+			// The recovered ones are kept for recoverBPFState.
+			name:           "shared TC maps missing: probe later",
+			globalMaps:     eventsMapsOnly,
+			wantBinary:     TC_INGRESS_CT_DENY_BINARY,
+			wantProbeLater: true,
+		},
+		{
+			// The events binary replaces the global maps, so the current ones
+			// aren't recovered or probed against.
+			name:           "events binary changed: probe later",
+			eventsChanged:  true,
+			globalMaps:     nil,
+			wantBinary:     TC_INGRESS_CT_DENY_BINARY,
+			wantProbeLater: true,
+		},
+		{
+			name:          "events binary changed, kfuncs missing: regular",
+			eventsChanged: true,
+			kfuncErr:      errors.New(`kfunc "bpf_skb_ct_lookup" not found in kernel BTF`),
+			wantBinary:    TC_INGRESS_BINARY,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			saved := checkKfuncs
+			defer func() { checkKfuncs = saved }()
+			checkKfuncs = func([]string) error { return tt.kfuncErr }
+			closed := recordClosedFDs(t)
+			errsBefore := probeErrorCount(t)
+
+			mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			if tt.kfuncErr == nil && !tt.eventsChanged {
+				mockBpfClient.EXPECT().RecoverGlobalMaps().Return(tt.globalMaps, nil).Times(1)
+			}
+			_, ctDenyBinary := ingressBinaries(tt.enableIPv6)
+			if tt.wantProbe {
+				if tt.probeErr != nil {
+					mockBpfClient.EXPECT().LoadBpfFile(ctDenyBinary, ctDenyProbePinPrefix).Return(nil, nil, tt.probeErr).Times(1)
+				} else {
+					mockBpfClient.EXPECT().LoadBpfFile(ctDenyBinary, ctDenyProbePinPrefix).Return(probeLoaded, probeMaps, nil).Times(1)
+				}
+			}
+
+			c := &bpfClient{bpfSDKClient: mockBpfClient}
+			binary, probeLater := c.chooseIngressBinary(tt.enableIPv6, tt.eventsChanged)
+			assert.Equal(t, tt.wantBinary, binary)
+			assert.Equal(t, tt.wantProbeLater, probeLater)
+			// The probe closes the FDs its own load opened, once each. The recovered
+			// global maps stay open and are kept for recoverBPFState, since their
+			// FDs are in the SDK's map cache.
+			assert.ElementsMatch(t, tt.wantClosed, *closed)
+			assert.Equal(t, tt.globalMaps, c.probeGlobalMaps)
+			assert.Equal(t, tt.wantProbeError, probeErrorCount(t)-errsBefore)
+		})
+	}
+}
+
+// bpffsRecorder records unpinned paths and closed FDs instead of touching bpffs.
+type bpffsRecorder struct {
+	unpinErr     error  // returned by every unpin, if set
+	unpinErrPath string // if set, unpinErr is returned only for this path
+	// closeErrPath fails like the SDK when the unlink works but its close
+	// fails: the FD field is zeroed and an error returned.
+	closeErrPath string
+	unpinned     []string
+	mapFDs       map[string]uint32 // map FD passed for each unpinned map path
+	closed       []int
+}
+
+func (r *bpffsRecorder) errFor(pinPath string) error {
+	if r.unpinErrPath != "" && pinPath != r.unpinErrPath {
+		return nil
+	}
+	return r.unpinErr
+}
+
+func recordBPFFS(t *testing.T) *bpffsRecorder {
+	t.Helper()
+	r := &bpffsRecorder{mapFDs: map[string]uint32{}}
+	origProgram, origMap, origClose := unpinProgram, unpinMap, closeFD
+	t.Cleanup(func() { unpinProgram, unpinMap, closeFD = origProgram, origMap, origClose })
+	// Like the SDK, a successful unlink zeroes the FD field before closing it.
+	unpinProgram = func(p *goebpfprogs.BpfProgram, pinPath string) error {
+		r.unpinned = append(r.unpinned, pinPath)
+		if err := r.errFor(pinPath); err != nil {
+			return err
+		}
+		p.ProgFD = 0
+		if pinPath == r.closeErrPath {
+			return errors.New("close failed")
+		}
+		return nil
+	}
+	unpinMap = func(m *goebpfmaps.BpfMap, pinPath string) error {
+		r.unpinned = append(r.unpinned, pinPath)
+		r.mapFDs[pinPath] = m.MapFD
+		if err := r.errFor(pinPath); err != nil {
+			return err
+		}
+		m.MapFD = 0
+		if pinPath == r.closeErrPath {
+			return errors.New("close failed")
+		}
+		return nil
+	}
+	closeFD = func(fd int) error {
+		r.closed = append(r.closed, fd)
+		return nil
+	}
+	return r
+}
+
+// unloadPins is in the order deleteBPFProgramAndMaps unpins.
+func unloadPins(podIdentifier, direction string) []string {
+	pins := []string{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction)}
+	for _, name := range utils.NamespacedBPFMapsForDirection(direction) {
+		pins = append(pins, utils.GetBPFMapPinPath(podIdentifier, name))
+	}
+	return pins
+}
+
+func concat(lists ...[]string) []string {
+	var all []string
+	for _, l := range lists {
+		all = append(all, l...)
+	}
+	return all
+}
+
+// Fake map FDs; recordBPFFS never closes them.
+const (
+	testMapFD              = 1001
+	testPodStateMapFD      = 1002
+	testClusterPolicyMapFD = 1003
+)
+
+func loadedProgram(t *testing.T, podIdentifier, direction string) (map[string]goelf.BpfData, int) {
+	t.Helper()
+	progFD := disposableFD(t)
+	t.Cleanup(func() { syscall.Close(progFD) })
+	mapName, podStateMapName, clusterPolicyMapName := utils.TC_INGRESS_MAP, utils.TC_INGRESS_POD_STATE_MAP, utils.TC_CLUSTER_POLICY_INGRESS_MAP
+	if direction == "egress" {
+		mapName, podStateMapName, clusterPolicyMapName = utils.TC_EGRESS_MAP, utils.TC_EGRESS_POD_STATE_MAP, utils.TC_CLUSTER_POLICY_EGRESS_MAP
+	}
+	// loadBPFProgram requires only this direction's three maps.
+	return map[string]goelf.BpfData{utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction): {
+		Program: goebpfprogs.BpfProgram{ProgFD: progFD},
+		Maps: map[string]goebpfmaps.BpfMap{
+			mapName:              {MapID: uint32(progFD), MapFD: testMapFD},
+			podStateMapName:      {MapFD: testPodStateMapFD},
+			clusterPolicyMapName: {MapFD: testClusterPolicyMapFD},
+		},
+	}}, progFD
+}
+
+// assertUnpinnedMapFDs checks each map pin was unpinned through its own map,
+// whose FD the real unpin closes.
+func assertUnpinnedMapFDs(t *testing.T, bpffs *bpffsRecorder, podIdentifier, direction string) {
+	t.Helper()
+	mapPinPath, clusterPolicyMapPinPath := utils.GetBPFMapPinPathFromPodIdentifier(podIdentifier, direction)
+	assert.Equal(t, uint32(testMapFD), bpffs.mapFDs[mapPinPath])
+	assert.Equal(t, uint32(testClusterPolicyMapFD), bpffs.mapFDs[clusterPolicyMapPinPath])
+	assert.Equal(t, uint32(testPodStateMapFD), bpffs.mapFDs[utils.GetPodStateBPFMapPinPathFromPodIdentifier(podIdentifier, direction)])
+}
+
+func stubHostVeth(t *testing.T) {
+	t.Helper()
+	orig := utils.GetHostVethName
+	t.Cleanup(func() { utils.GetHostVethName = orig })
+	utils.GetHostVethName = func(string, string, int, []string) (string, error) { return "mockedveth0", nil }
+}
+
+func assertNotRegistered(t *testing.T, client *bpfClient, pod types.NamespacedName) {
+	t.Helper()
+	podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
+	_, ingress := client.ingressPodToProgMap.Load(podKey)
+	_, egress := client.egressPodToProgMap.Load(podKey)
+	assert.False(t, ingress || egress, "a failed attach must not register the pod")
+}
+
+func sdkAPIErrCount(t *testing.T, label string) float64 {
+	t.Helper()
+	var m dto.Metric
+	assert.NoError(t, sdkAPIErr.WithLabelValues(label).Write(&m))
+	return m.GetCounter().GetValue()
+}
+
+// #621: ingress loads, then the egress load fails. Nothing is attached, so the
+// strict TC mock fails the test on any attach or detach.
+func TestBpfClient_AttacheBPFProbes_EgressLoadFailureUnloadsIngress(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	bpffs := recordBPFFS(t)
+	stubHostVeth(t)
+
+	pod := types.NamespacedName{Name: "cron-29748810-792ck", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	ingressLoad, _ := loadedProgram(t, podIdentifier, "ingress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(nil, nil, errors.New("failed to load progs")),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	client.ingressInMemoryMap.Store(podIdentifier, &InMemoryBpfMap{})
+	client.clusterPolicyIngressInMemoryMap.Store(podIdentifier, &InMemoryBpfMap{})
+	rollbacksBefore, unpinErrsBefore := sdkAPIErrCount(t, "unloadBPFProgram"), sdkAPIErrCount(t, "unloadBPFProgram-unpin")
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	assert.ErrorContains(t, err, "failed to load progs")
+	assert.Equal(t, float64(1), sdkAPIErrCount(t, "unloadBPFProgram")-rollbacksBefore)
+	assert.Equal(t, float64(0), sdkAPIErrCount(t, "unloadBPFProgram-unpin")-unpinErrsBefore)
+	_, ingressShadow := client.ingressInMemoryMap.Load(podIdentifier)
+	_, clusterPolicyShadow := client.clusterPolicyIngressInMemoryMap.Load(podIdentifier)
+	assert.False(t, ingressShadow || clusterPolicyShadow, "the unloaded direction's shadow maps must go")
+	assert.False(t, client.HasBPFContext(podIdentifier), "the ingress program must be unloaded")
+	assert.Equal(t, unloadPins(podIdentifier, "ingress"), bpffs.unpinned)
+	assertNotRegistered(t, client, pod)
+}
+
+func TestBpfClient_AttacheBPFProbes_EgressAttachFailureUnloadsBoth(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	bpffs := recordBPFFS(t)
+	stubHostVeth(t)
+
+	pod := types.NamespacedName{Name: "job-a-x1", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace("mockedveth0", egressProgFD, gomock.Any()).Return(errors.New("Link not found"))
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, false)
+	assert.ErrorContains(t, err, "Link not found")
+	assert.False(t, client.HasBPFContext(podIdentifier))
+	assert.ElementsMatch(t, concat(unloadPins(podIdentifier, "ingress"), unloadPins(podIdentifier, "egress")), bpffs.unpinned)
+	assertUnpinnedMapFDs(t, bpffs, podIdentifier, "ingress")
+	assertUnpinnedMapFDs(t, bpffs, podIdentifier, "egress")
+	assertNotRegistered(t, client, pod)
+}
+
+func TestBpfClient_AttacheBPFProbes_IngressAttachFailureUnloadsBoth(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	bpffs := recordBPFFS(t)
+	stubHostVeth(t)
+
+	pod := types.NamespacedName{Name: "job-b-x1", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, _ := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).Return(errors.New("Link not found"))
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, false)
+	assert.ErrorContains(t, err, "Link not found")
+	assert.False(t, client.HasBPFContext(podIdentifier))
+	assert.ElementsMatch(t, concat(unloadPins(podIdentifier, "ingress"), unloadPins(podIdentifier, "egress")), bpffs.unpinned)
+	assertNotRegistered(t, client, pod)
+}
+
+// Each hook gets one replace with the loaded program, and nothing is rolled
+// back. The strict mock fails the test on any attach, detach or cleanup.
+func TestBpfClient_AttacheBPFProbes_ReplacesEachHook(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	bpffs := recordBPFFS(t)
+	stubHostVeth(t)
+
+	pod := types.NamespacedName{Name: "job-c-x1", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace("mockedveth0", egressProgFD, gomock.Any()).Return(nil)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+	podKey := utils.GetPodNamespacedName(pod.Name, pod.Namespace)
+	_, ingressRegistered := client.ingressPodToProgMap.Load(podKey)
+	_, egressRegistered := client.egressPodToProgMap.Load(podKey)
+	assert.True(t, ingressRegistered && egressRegistered)
+	assert.Empty(t, bpffs.unpinned, "a successful replace must not roll anything back")
+}
+
+// A failed replace fails the attach like any attach error: the programs this
+// call loaded are unloaded and the pod is not registered.
+func TestBpfClient_AttacheBPFProbes_ReplaceFailureUnloads(t *testing.T) {
+	for _, direction := range []string{"ingress", "egress"} {
+		t.Run(direction, func(t *testing.T) {
+			client, _ := newRaceTestBpfClient(t)
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			bpffs := recordBPFFS(t)
+			stubHostVeth(t)
+
+			pod := types.NamespacedName{Name: "job-c-x1", Namespace: "ns"}
+			podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+			mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+			ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+			egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+			gomock.InOrder(
+				mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+				mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+			)
+			// The strict mock fails the test on any attach or detach.
+			if direction == "ingress" {
+				mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).Return(errors.New("replace failed"))
+			} else {
+				mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).Return(nil)
+				mockTCClient.EXPECT().TCIngressReplace("mockedveth0", egressProgFD, gomock.Any()).Return(errors.New("replace failed"))
+			}
+			wantUnpinned := concat(unloadPins(podIdentifier, "ingress"), unloadPins(podIdentifier, "egress"))
+			client.bpfSDKClient = mockSDKClient
+			client.bpfTCClient = mockTCClient
+
+			_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+			assert.ErrorContains(t, err, "replace failed")
+			assert.False(t, client.HasBPFContext(podIdentifier))
+			assert.Equal(t, wantUnpinned, bpffs.unpinned)
+			assertNotRegistered(t, client, pod)
+		})
+	}
+}
+
+// ReAttachEbpfProbes replaces the filter of each veth whose program it reloads.
+func TestBpfClient_ReAttachEbpfProbes_ReplacesFilter(t *testing.T) {
+	for _, direction := range []string{"ingress", "egress"} {
+		t.Run(direction, func(t *testing.T) {
+			client, _ := newRaceTestBpfClient(t)
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			recordBPFFS(t)
+			podIdentifier := utils.GetPodIdentifier("web-a", "ns")
+			pinPaths := map[string]string{"eni1": utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction)}
+
+			load, progFD := loadedProgram(t, podIdentifier, direction)
+			mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(load, nil, nil)
+			mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+			if direction == "ingress" {
+				client.interfaceNametoIngressPinPath = pinPaths
+				mockTCClient.EXPECT().TCEgressReplace("eni1", progFD, gomock.Any()).Return(nil)
+			} else {
+				client.interfaceNametoEgressPinPath = pinPaths
+				mockTCClient.EXPECT().TCIngressReplace("eni1", progFD, gomock.Any()).Return(nil)
+			}
+			client.bpfSDKClient = mockSDKClient
+			client.bpfTCClient = mockTCClient
+
+			assert.NoError(t, client.ReAttachEbpfProbes())
+			assert.True(t, client.HasBPFContext(podIdentifier))
+		})
+	}
+}
+
+// recoverBPFState reuses the global maps the ct-deny probe recovered instead
+// of recovering them again, so the FDs in the SDK's map cache stay the ones
+// the agent uses.
+func TestRecoverBPFState_ReusesProbeGlobalMaps(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockBpfClient.EXPECT().RecoverGlobalMaps().Times(0)
+	mockBpfClient.EXPECT().RecoverAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{}, nil).AnyTimes()
+
+	c := NewMockBpfClient()
+	c.probeGlobalMaps = map[string]goebpfmaps.BpfMap{
+		CONNTRACK_MAP_PIN_PATH:     {MapFD: 50},
+		POLICY_EVENTS_MAP_PIN_PATH: {MapFD: 51},
+	}
+	globalMaps := new(sync.Map)
+	conntrackPresent, eventsPresent, eventsFD, _, _, err := c.recoverBPFState(mockTCClient, mockBpfClient, new(sync.Map), globalMaps, false, false, false)
+	assert.NoError(t, err)
+	assert.True(t, conntrackPresent)
+	assert.True(t, eventsPresent)
+	assert.Equal(t, 51, eventsFD)
+	conntrackMap, ok := globalMaps.Load(CONNTRACK_MAP_PIN_PATH)
+	assert.True(t, ok)
+	assert.Equal(t, uint32(50), conntrackMap.(goebpfmaps.BpfMap).MapFD)
+}
+
+// loadTCSharedMaps reuses only the shared maps recoverBPFState stored. If they
+// weren't stored, every restart would create new ones, and the programs pods
+// already run would keep the old config.
+func TestRecoverBPFState_StoresSharedTCMaps(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	// Distinct fake FDs, only so the test can tell which map was stored under
+	// which pin path. Nothing is opened: the SDK is mocked.
+	mockBpfClient.EXPECT().RecoverGlobalMaps().Return(map[string]goebpfmaps.BpfMap{
+		TC_CONFIG_MAP_PIN_PATH:         {MapFD: 60},
+		TCP_RESET_PENDING_MAP_PIN_PATH: {MapFD: 61},
+	}, nil)
+	mockBpfClient.EXPECT().RecoverAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{}, nil).AnyTimes()
+
+	c := NewMockBpfClient()
+	globalMaps := new(sync.Map)
+	_, _, _, _, _, err := c.recoverBPFState(mockTCClient, mockBpfClient, new(sync.Map), globalMaps, false, false, false)
+	require.NoError(t, err)
+	for pinPath, fd := range map[string]uint32{TC_CONFIG_MAP_PIN_PATH: 60, TCP_RESET_PENDING_MAP_PIN_PATH: 61} {
+		stored, ok := globalMaps.Load(pinPath)
+		require.True(t, ok, pinPath)
+		assert.Equal(t, fd, stored.(goebpfmaps.BpfMap).MapFD, pinPath)
+	}
+}
+
+// The probe that runs after the events binary created the global maps.
+func TestCtDenyBinaryLoads(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	closed := recordClosedFDs(t)
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockBpfClient.EXPECT().LoadBpfFile(TC_INGRESS_CT_DENY_BINARY, ctDenyProbePinPrefix).Return(nil, nil, errors.New("boom")).Times(1)
+	c := &bpfClient{bpfSDKClient: mockBpfClient}
+	assert.False(t, c.ctDenyBinaryLoads(TC_INGRESS_CT_DENY_BINARY))
+	assert.Empty(t, *closed)
+}
+
+// The probe prefix must not be a possible pod identifier prefix, so removing
+// its pins can't touch a pod's. Pod names and namespaces are lowercase.
+func TestCtDenyProbePinPrefixIsNotAPodIdentifier(t *testing.T) {
+	id := utils.GetPodIdentifier("ctdeny.probe.x-abc", "default")
+	assert.False(t, strings.HasPrefix(id, ctDenyProbePinPrefix), id)
+	assert.NotEqual(t, strings.ToLower(ctDenyProbePinPrefix), ctDenyProbePinPrefix)
+	// The SDK splits a pin name at its first "_" to find the prefix, and treats
+	// maps under a prefix it doesn't recognize as global.
+	assert.NotContains(t, ctDenyProbePinPrefix, "_")
+}
+
+// The ct-deny ingress binaries must be installed under the regular ingress
+// binary's name. cp keeps its own copy of the names, so check they agree.
+func TestCtDenyIngressHostBinaryName(t *testing.T) {
+	for _, enableIPv6 := range []bool{false, true} {
+		regular, ctDeny := ingressBinaries(enableIPv6)
+		assert.Equal(t, regular, cp.HostBinaryName(ctDeny))
+		assert.Equal(t, regular, cp.HostBinaryName(regular))
+	}
+}
+
+// TestCheckAndUpdateBPFBinaries_CtDenyIngress checks that the selected ingress
+// binary is compared with the host copy under the regular ingress binary's
+// name, so switching between the regular and ct-deny variants, in either
+// direction, marks the ingress probes for reload.
+func TestCheckAndUpdateBPFBinaries_CtDenyIngress(t *testing.T) {
+	tests := []struct {
+		name       string
+		binary     string
+		hostCopy   []byte // installed under the regular ingress binary's name; nil: none
+		wantUpdate bool
+	}{
+		{name: "v4 regular to ct-deny", binary: TC_INGRESS_CT_DENY_BINARY, hostCopy: []byte("regular"), wantUpdate: true},
+		{name: "v4 ct-deny to regular", binary: TC_INGRESS_BINARY, hostCopy: []byte("ct-deny"), wantUpdate: true},
+		{name: "v4 ct-deny, no host copy", binary: TC_INGRESS_CT_DENY_BINARY, wantUpdate: true},
+		{name: "v4 ct-deny, unchanged", binary: TC_INGRESS_CT_DENY_BINARY, hostCopy: []byte("ct-deny"), wantUpdate: false},
+		{name: "v6 regular to ct-deny", binary: TC_V6_INGRESS_CT_DENY_BINARY, hostCopy: []byte("regular"), wantUpdate: true},
+		{name: "v6 ct-deny, unchanged", binary: TC_V6_INGRESS_CT_DENY_BINARY, hostCopy: []byte("ct-deny"), wantUpdate: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// checkAndUpdateBPFBinaries reads the new binaries from the
+			// working directory and their host copies from hostBinaryPath.
+			t.Chdir(t.TempDir())
+			hostDir := t.TempDir() + "/"
+			content := "regular"
+			if tt.binary == TC_INGRESS_CT_DENY_BINARY || tt.binary == TC_V6_INGRESS_CT_DENY_BINARY {
+				content = "ct-deny"
+			}
+			assert.NoError(t, os.WriteFile(tt.binary, []byte(content), 0644))
+			if tt.hostCopy != nil {
+				regular, _ := ingressBinaries(tt.binary == TC_V6_INGRESS_BINARY || tt.binary == TC_V6_INGRESS_CT_DENY_BINARY)
+				assert.NoError(t, os.WriteFile(hostDir+regular, tt.hostCopy, 0644))
+			}
+			ingress, egress, events, err := checkAndUpdateBPFBinaries(nil, []string{tt.binary}, hostDir)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.wantUpdate, ingress)
+			assert.False(t, egress)
+			assert.False(t, events)
+		})
+	}
+}
+
+func TestBpfClient_AttacheBPFProbes_FailureKeepsSharedPrograms(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	bpffs := recordBPFFS(t)
+	stubHostVeth(t)
+
+	podIdentifier := utils.GetPodIdentifier("app-7d4b9c-a", "ns")
+	livePodKey := utils.GetPodNamespacedName("app-7d4b9c-a", "ns")
+	seedLastPodOfIdentifier(t, client, podIdentifier, livePodKey, 100, 101)
+	before, _ := client.policyEndpointeBPFContext.Load(podIdentifier)
+	ingressProgFD := before.(BPFContext).ingressPgmInfo.Program.ProgFD
+	egressProgFD := before.(BPFContext).egressPgmInfo.Program.ProgFD
+	t.Cleanup(func() { syscall.Close(ingressProgFD); syscall.Close(egressProgFD) })
+
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), gomock.Any()).Times(0)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace("mockedveth0", egressProgFD, gomock.Any()).Return(errors.New("Link not found"))
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	newPod := types.NamespacedName{Name: "app-7d4b9c-b", Namespace: "ns"}
+	_, err := client.AttacheBPFProbes(newPod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	assert.Error(t, err)
+	after, ok := client.policyEndpointeBPFContext.Load(podIdentifier)
+	require.True(t, ok, "the live pod's programs must stay")
+	assert.Equal(t, before, after)
+	assert.Empty(t, bpffs.unpinned)
+	assert.Empty(t, bpffs.closed)
+	_, live := client.ingressPodToProgMap.Load(livePodKey)
+	assert.True(t, live)
+	assertNotRegistered(t, client, newPod)
+}
+
+// After a restart, recovered programs have no registered pods but are still in
+// use. Only the program this call loaded is unloaded.
+func TestBpfClient_AttacheBPFProbes_FailureKeepsRecoveredProgram(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	bpffs := recordBPFFS(t)
+	stubHostVeth(t)
+
+	pod := types.NamespacedName{Name: "app-7d4b9c-a", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	recovered := BPFContext{ingressPgmInfo: goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgFD: 41}}}
+	client.policyEndpointeBPFContext.Store(podIdentifier, recovered)
+
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("mockedveth0", 41, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace("mockedveth0", egressProgFD, gomock.Any()).Return(errors.New("Link not found"))
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, false)
+	assert.Error(t, err)
+	after, ok := client.policyEndpointeBPFContext.Load(podIdentifier)
+	require.True(t, ok)
+	assert.Equal(t, recovered, after, "only the egress program loaded by this call is unloaded")
+	assert.Equal(t, unloadPins(podIdentifier, "egress"), bpffs.unpinned)
+}
+
+// A pod whose veth is gone, here on its second interface, fails before any
+// program is loaded or attached.
+func TestBpfClient_AttacheBPFProbes_MissingInterfaceLoadsNothing(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	bpffs := recordBPFFS(t)
+	orig := utils.GetHostVethName
+	defer func() { utils.GetHostVethName = orig }()
+	utils.GetHostVethName = func(_ string, _ string, index int, _ []string) (string, error) {
+		if index == 1 {
+			return "", errors.New("veth not found")
+		}
+		return "mockedveth0", nil
+	}
+
+	pod := types.NamespacedName{Name: "multi-nic", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	client.bpfSDKClient = mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	client.bpfTCClient = mock_tc.NewMockBpfTc(ctrl)
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, 2, false)
+	assert.ErrorContains(t, err, "veth not found")
+	assert.False(t, client.HasBPFContext(podIdentifier))
+	assert.Empty(t, bpffs.unpinned)
+	assertNotRegistered(t, client, pod)
+}
+
+func TestBpfClient_AttacheBPFProbes_RetryAfterFailedAttachLoadsAgain(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	recordBPFFS(t)
+	stubHostVeth(t)
+
+	pod := types.NamespacedName{Name: "cron-29748810-792ck", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	firstIngress, _ := loadedProgram(t, podIdentifier, "ingress")
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(firstIngress, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(nil, nil, errors.New("failed to load progs")),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace("mockedveth0", egressProgFD, gomock.Any()).Return(nil)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.Error(t, err)
+	first, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+	assert.True(t, first, "the retry loads fresh programs, so the caller must program their maps")
+	value, ok := client.policyEndpointeBPFContext.Load(podIdentifier)
+	require.True(t, ok)
+	assert.Equal(t, ingressProgFD, value.(BPFContext).ingressPgmInfo.Program.ProgFD)
+	assert.Equal(t, egressProgFD, value.(BPFContext).egressPgmInfo.Program.ProgFD)
+	_, registered := client.egressPodToProgMap.Load(utils.GetPodNamespacedName(pod.Name, pod.Namespace))
+	assert.True(t, registered)
+}
+
+func TestBpfClient_ReAttachEbpfProbes_FailedAttachUnloads(t *testing.T) {
+	for _, direction := range []string{"ingress", "egress"} {
+		t.Run(direction, func(t *testing.T) {
+			client, _ := newRaceTestBpfClient(t)
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			bpffs := recordBPFFS(t)
+			podIdentifier := utils.GetPodIdentifier("gone-a", "ns")
+			pinPaths := map[string]string{"eni1": utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction)}
+
+			load, progFD := loadedProgram(t, podIdentifier, direction)
+			mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(load, nil, nil)
+			mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+			if direction == "ingress" {
+				client.interfaceNametoIngressPinPath = pinPaths
+				mockTCClient.EXPECT().TCEgressReplace("eni1", progFD, gomock.Any()).Return(errors.New("Link not found"))
+			} else {
+				client.interfaceNametoEgressPinPath = pinPaths
+				mockTCClient.EXPECT().TCIngressReplace("eni1", progFD, gomock.Any()).Return(errors.New("Link not found"))
+			}
+			client.bpfSDKClient = mockSDKClient
+			client.bpfTCClient = mockTCClient
+
+			assert.NoError(t, client.ReAttachEbpfProbes())
+			assert.False(t, client.HasBPFContext(podIdentifier))
+			assert.Equal(t, unloadPins(podIdentifier, direction), bpffs.unpinned)
+		})
+	}
+}
+
+// A failed load unpins and closes the objects it created so that a retry for
+// the same pod identifier starts from a clean slate.
+func TestBpfClient_loadBPFProgram_FailureUnpins(t *testing.T) {
+	podIdentifier := "test-abcd"
+	pinPath := utils.GetBPFPinPathFromPodIdentifier(podIdentifier, "egress")
+	mapPinPrefix := utils.BPF_MAPS_PIN_PATH_DIRECTORY + podIdentifier + "_"
+	// loadedMaps returned by the SDK on a successful-but-partial call.
+	loadedMaps := map[string]goebpfmaps.BpfMap{
+		"egress_map":           {MapFD: 21},
+		"egress_pod_state_map": {MapFD: 22},
+	}
+	tests := map[string]struct {
+		loadReturn    map[string]goelf.BpfData
+		loadMaps      map[string]goebpfmaps.BpfMap
+		loadErr       error
+		unlinkErrPath string // unpin of this pin fails before unlink; SDK keeps the FD
+		closeErrPath  string // unpin of this pin unlinks, zeroes the FD, then fails close
+		wantUnpinned  []string
+		wantClosed    []int // FDs closed only when the SDK still holds them
+	}{
+		// SDK-level error: closeLoadedObjects is not called, nothing to unpin.
+		"load error": {loadErr: errors.New("failed to load progs")},
+		// No program data at pin path: only the maps in loadedMaps are unpinned.
+		"no program data": {
+			loadReturn:   map[string]goelf.BpfData{},
+			loadMaps:     loadedMaps,
+			wantUnpinned: []string{mapPinPrefix + "egress_map", mapPinPrefix + "egress_pod_state_map"},
+		},
+		// Invalid program FD (0): program is skipped, maps in loadedMaps are unpinned.
+		"invalid program FD": {
+			loadReturn:   map[string]goelf.BpfData{pinPath: {Maps: map[string]goebpfmaps.BpfMap{"m": {}}}},
+			loadMaps:     loadedMaps,
+			wantUnpinned: []string{mapPinPrefix + "egress_map", mapPinPrefix + "egress_pod_state_map"},
+		},
+		// No maps in BpfData: program pin is removed, maps in loadedMaps are unpinned.
+		"no maps": {
+			loadReturn:   map[string]goelf.BpfData{pinPath: {Program: goebpfprogs.BpfProgram{ProgFD: 7}}},
+			loadMaps:     loadedMaps,
+			wantUnpinned: []string{pinPath, mapPinPrefix + "egress_map", mapPinPrefix + "egress_pod_state_map"},
+		},
+		// Missing-map failure with non-empty loadedMaps: the new per-map check
+		// triggers closeLoadedObjects with the maps the SDK placed in loadedMaps.
+		"missing map failure with loaded maps": {
+			loadReturn: map[string]goelf.BpfData{pinPath: {
+				Program: goebpfprogs.BpfProgram{ProgFD: 7},
+				Maps: map[string]goebpfmaps.BpfMap{
+					"egress_map":    {MapFD: 31},
+					"cp_egress_map": {MapFD: 32},
+					// egress_pod_state_map absent — triggers missing-map error
+				},
+			}},
+			loadMaps:     loadedMaps, // SDK also populated loadedMaps
+			wantUnpinned: []string{pinPath, mapPinPrefix + "egress_map", mapPinPrefix + "egress_pod_state_map"},
+		},
+		// Unlink fails: the SDK still holds the FD, so closeLoadedObjects must
+		// close it itself.
+		"prog unpin fails before unlink": {
+			loadReturn:    map[string]goelf.BpfData{pinPath: {Program: goebpfprogs.BpfProgram{ProgFD: 7}}},
+			loadMaps:      loadedMaps,
+			unlinkErrPath: pinPath,
+			wantUnpinned:  []string{pinPath, mapPinPrefix + "egress_map", mapPinPrefix + "egress_pod_state_map"},
+			wantClosed:    []int{7},
+		},
+		"map unpin fails before unlink": {
+			loadReturn:    map[string]goelf.BpfData{},
+			loadMaps:      loadedMaps,
+			unlinkErrPath: mapPinPrefix + "egress_map",
+			wantUnpinned:  []string{mapPinPrefix + "egress_map", mapPinPrefix + "egress_pod_state_map"},
+			wantClosed:    []int{21},
+		},
+		// Unlink succeeds but the SDK's own close fails: the SDK has already
+		// zeroed the field and released the FD, so nothing may be closed again.
+		"prog unpin zeroes FD then fails close": {
+			loadReturn:   map[string]goelf.BpfData{pinPath: {Program: goebpfprogs.BpfProgram{ProgFD: 7}}},
+			loadMaps:     loadedMaps,
+			closeErrPath: pinPath,
+			wantUnpinned: []string{pinPath, mapPinPrefix + "egress_map", mapPinPrefix + "egress_pod_state_map"},
+		},
+		"map unpin zeroes FD then fails close": {
+			loadReturn:   map[string]goelf.BpfData{},
+			loadMaps:     loadedMaps,
+			closeErrPath: mapPinPrefix + "egress_map",
+			wantUnpinned: []string{mapPinPrefix + "egress_map", mapPinPrefix + "egress_pod_state_map"},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			bpffs := recordBPFFS(t)
+			if tt.unlinkErrPath != "" {
+				bpffs.unpinErr = errors.New("unlink failed")
+				bpffs.unpinErrPath = tt.unlinkErrPath
+			}
+			bpffs.closeErrPath = tt.closeErrPath
+			mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(tt.loadReturn, tt.loadMaps, tt.loadErr)
+			client := &bpfClient{bpfSDKClient: mockSDKClient}
+
+			_, _, err := client.loadBPFProgram("egress.bpf.o", "egress", podIdentifier)
+			assert.Error(t, err)
+			assert.ElementsMatch(t, tt.wantUnpinned, bpffs.unpinned)
+			assert.ElementsMatch(t, tt.wantClosed, bpffs.closed)
+		})
+	}
+}
+
+func TestBpfClient_AttacheBPFProbes_SecondInterfaceAttachFailureUnloads(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	bpffs := recordBPFFS(t)
+	orig := utils.GetHostVethName
+	defer func() { utils.GetHostVethName = orig }()
+	utils.GetHostVethName = func(_ string, _ string, index int, _ []string) (string, error) {
+		return fmt.Sprintf("mockedveth%d", index), nil
+	}
+
+	pod := types.NamespacedName{Name: "multi-nic", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCIngressReplace("mockedveth0", egressProgFD, gomock.Any()).Return(nil)
+	mockTCClient.EXPECT().TCEgressReplace("mockedveth1", ingressProgFD, gomock.Any()).Return(errors.New("Link not found"))
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, 2, true)
+	assert.ErrorContains(t, err, "Link not found")
+	assert.False(t, client.HasBPFContext(podIdentifier))
+	assert.ElementsMatch(t, concat(unloadPins(podIdentifier, "ingress"), unloadPins(podIdentifier, "egress")), bpffs.unpinned)
+	assertNotRegistered(t, client, pod)
+}
+
+// A rollback whose unpins fail still drops the program from the context, and
+// counts the failure.
+func TestBpfClient_AttacheBPFProbes_RollbackUnpinFailureIsCounted(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	bpffs := recordBPFFS(t)
+	bpffs.unpinErr = errors.New("unpin failed")
+	stubHostVeth(t)
+
+	pod := types.NamespacedName{Name: "job-u-x1", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	ingressLoad, _ := loadedProgram(t, podIdentifier, "ingress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(nil, nil, errors.New("failed to load progs")),
+	)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mock_tc.NewMockBpfTc(ctrl)
+
+	unpinErrsBefore := sdkAPIErrCount(t, "unloadBPFProgram-unpin")
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	assert.ErrorContains(t, err, "failed to load progs")
+	assert.Equal(t, float64(1), sdkAPIErrCount(t, "unloadBPFProgram-unpin")-unpinErrsBefore)
+	assert.False(t, client.HasBPFContext(podIdentifier))
+}
+
+func TestBpfClient_deleteBPFProgramAndMaps_ReturnsUnpinErrors(t *testing.T) {
+	podIdentifier := utils.GetPodIdentifier("app-a", "ns")
+	for _, pinPath := range unloadPins(podIdentifier, "ingress") {
+		t.Run(pinPath, func(t *testing.T) {
+			client, _ := newRaceTestBpfClient(t)
+			bpffs := recordBPFFS(t)
+			bpffs.unpinErr, bpffs.unpinErrPath = errors.New("unpin failed"), pinPath
+			seedLastPodOfIdentifier(t, client, podIdentifier, utils.GetPodNamespacedName("app-a", "ns"), 100, 101)
+
+			assert.ErrorContains(t, client.deleteBPFProgramAndMaps(podIdentifier, "ingress"), "unpin failed")
+			assert.Len(t, bpffs.unpinned, 4, "every pin is still attempted")
+		})
+	}
+}
+
+// A startup reattach that fails with a recovered program, which other pods of
+// the identifier may still run, leaves it loaded.
+func TestBpfClient_ReAttachEbpfProbes_FailedAttachKeepsRecoveredProgram(t *testing.T) {
+	for _, direction := range []string{"ingress", "egress"} {
+		t.Run(direction, func(t *testing.T) {
+			client, _ := newRaceTestBpfClient(t)
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			bpffs := recordBPFFS(t)
+			podIdentifier := utils.GetPodIdentifier("kept-a", "ns")
+			recovered := BPFContext{
+				ingressPgmInfo: goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgFD: 41}},
+				egressPgmInfo:  goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgFD: 42}},
+			}
+			client.policyEndpointeBPFContext.Store(podIdentifier, recovered)
+			pinPaths := map[string]string{"eni1": utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction)}
+
+			client.bpfSDKClient = mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+			if direction == "ingress" {
+				client.interfaceNametoIngressPinPath = pinPaths
+				mockTCClient.EXPECT().TCEgressReplace("eni1", 41, gomock.Any()).Return(errors.New("Link not found"))
+			} else {
+				client.interfaceNametoEgressPinPath = pinPaths
+				mockTCClient.EXPECT().TCIngressReplace("eni1", 42, gomock.Any()).Return(errors.New("Link not found"))
+			}
+			client.bpfTCClient = mockTCClient
+
+			assert.NoError(t, client.ReAttachEbpfProbes())
+			after, ok := client.policyEndpointeBPFContext.Load(podIdentifier)
+			require.True(t, ok)
+			assert.Equal(t, recovered, after)
+			assert.Empty(t, bpffs.unpinned)
+		})
+	}
+}
+
+// When an unpin fails, the SDK leaves that object's FD open; it is closed once,
+// and only for the object whose unpin failed.
+func TestBpfClient_deleteBPFProgramAndMaps_ClosesFDAfterFailedUnpin(t *testing.T) {
+	podIdentifier := utils.GetPodIdentifier("app-a", "ns")
+	progPin := utils.GetBPFPinPathFromPodIdentifier(podIdentifier, "ingress")
+	mapPin, clusterPolicyMapPin := utils.GetBPFMapPinPathFromPodIdentifier(podIdentifier, "ingress")
+	podStatePin := utils.GetPodStateBPFMapPinPathFromPodIdentifier(podIdentifier, "ingress")
+	wantClosed := map[string]int{progPin: 300, mapPin: 301, podStatePin: 302, clusterPolicyMapPin: 303}
+	for pinPath, fd := range wantClosed {
+		t.Run(pinPath, func(t *testing.T) {
+			client, _ := newRaceTestBpfClient(t)
+			bpffs := recordBPFFS(t)
+			bpffs.unpinErr, bpffs.unpinErrPath = errors.New("unpin failed"), pinPath
+			client.policyEndpointeBPFContext.Store(podIdentifier, BPFContext{ingressPgmInfo: goelf.BpfData{
+				Program: goebpfprogs.BpfProgram{ProgFD: 300},
+				Maps: map[string]goebpfmaps.BpfMap{
+					utils.TC_INGRESS_MAP:                {MapFD: 301},
+					utils.TC_INGRESS_POD_STATE_MAP:      {MapFD: 302},
+					utils.TC_CLUSTER_POLICY_INGRESS_MAP: {MapFD: 303},
+				},
+			}})
+
+			assert.ErrorContains(t, client.deleteBPFProgramAndMaps(podIdentifier, "ingress"), "unpin failed")
+			assert.Equal(t, []int{fd}, bpffs.closed)
+		})
+	}
+}
+
+// A map missing from the context has no FD to close, even if its unpin fails:
+// its zero value must not close fd 0.
+func TestBpfClient_deleteBPFProgramAndMaps_FailedUnpinOfMissingMapClosesNothing(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	bpffs := recordBPFFS(t)
+	podIdentifier := utils.GetPodIdentifier("app-a", "ns")
+	_, clusterPolicyMapPin := utils.GetBPFMapPinPathFromPodIdentifier(podIdentifier, "ingress")
+	bpffs.unpinErr, bpffs.unpinErrPath = errors.New("unpin failed"), clusterPolicyMapPin
+	client.policyEndpointeBPFContext.Store(podIdentifier, BPFContext{ingressPgmInfo: goelf.BpfData{
+		Program: goebpfprogs.BpfProgram{ProgFD: 300},
+		Maps:    map[string]goebpfmaps.BpfMap{utils.TC_INGRESS_MAP: {MapFD: 301}},
+	}})
+
+	assert.ErrorContains(t, client.deleteBPFProgramAndMaps(podIdentifier, "ingress"), "unpin failed")
+	assert.Empty(t, bpffs.closed)
+}
+
+// When the unlink works but the SDK's own close fails, the SDK has already
+// zeroed the field and given up the FD, so nothing is closed again.
+func TestBpfClient_deleteBPFProgramAndMaps_FailedSDKCloseIsNotRepeated(t *testing.T) {
+	podIdentifier := utils.GetPodIdentifier("app-a", "ns")
+	for _, pinPath := range unloadPins(podIdentifier, "ingress") {
+		t.Run(pinPath, func(t *testing.T) {
+			client, _ := newRaceTestBpfClient(t)
+			bpffs := recordBPFFS(t)
+			bpffs.closeErrPath = pinPath
+			client.policyEndpointeBPFContext.Store(podIdentifier, BPFContext{ingressPgmInfo: goelf.BpfData{
+				Program: goebpfprogs.BpfProgram{ProgFD: 300},
+				Maps: map[string]goebpfmaps.BpfMap{
+					utils.TC_INGRESS_MAP:                {MapFD: 301},
+					utils.TC_INGRESS_POD_STATE_MAP:      {MapFD: 302},
+					utils.TC_CLUSTER_POLICY_INGRESS_MAP: {MapFD: 303},
+				},
+			}})
+
+			assert.ErrorContains(t, client.deleteBPFProgramAndMaps(podIdentifier, "ingress"), "close failed")
+			assert.Empty(t, bpffs.closed)
+		})
+	}
+}
+
+func TestLoadTCSharedMaps(t *testing.T) {
+	// Distinct fake FDs, only so the test can tell a reused map from a loaded
+	// one, and which were closed. Nothing is opened: the SDK is mocked and
+	// closeFD records.
+	recoveredConfig := goebpfmaps.BpfMap{MapFD: 70}
+	recoveredPending := goebpfmaps.BpfMap{MapFD: 71}
+	recoveredDrop := goebpfmaps.BpfMap{MapFD: 72}
+	loadedConfig := goebpfmaps.BpfMap{MapFD: 80}
+	loadedDrop := goebpfmaps.BpfMap{MapFD: 81}
+	sharedBinary := goelf.BpfCustomData{FilePath: TC_SHARED_BINARY, CustomPinPath: globalMapsPinPrefix}
+	allRecovered := map[string]goebpfmaps.BpfMap{
+		TC_CONFIG_MAP_PIN_PATH:                recoveredConfig,
+		TCP_RESET_PENDING_MAP_PIN_PATH:        recoveredPending,
+		POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH: recoveredDrop,
+	}
+	loadedAll := map[string]goebpfmaps.BpfMap{TC_CONFIG_MAP: loadedConfig, AWS_EVENTS_DROP_COUNT_MAP: loadedDrop}
+
+	tests := []struct {
+		name       string
+		recovered  map[string]goebpfmaps.BpfMap // pin paths recoverBPFState stored
+		reloadMaps bool
+		loadMaps   map[string]goebpfmaps.BpfMap
+		loadErr    error
+		wantLoad   bool
+		want       goebpfmaps.BpfMap
+		wantDrop   goebpfmaps.BpfMap
+		wantClosed []int
+		wantErr    bool
+	}{
+		{
+			// Pods' programs reference the pinned maps, so they are kept.
+			name:      "recovered: reused",
+			recovered: allRecovered,
+			want:      recoveredConfig,
+			wantDrop:  recoveredDrop,
+		},
+		{
+			name:     "first start: loaded",
+			loadMaps: loadedAll,
+			wantLoad: true,
+			want:     loadedConfig,
+			wantDrop: loadedDrop,
+		},
+		{
+			name:       "only one map recovered: loaded",
+			recovered:  map[string]goebpfmaps.BpfMap{TC_CONFIG_MAP_PIN_PATH: recoveredConfig},
+			loadMaps:   loadedAll,
+			wantLoad:   true,
+			want:       loadedConfig,
+			wantDrop:   loadedDrop,
+			wantClosed: []int{int(recoveredConfig.MapFD)},
+		},
+		{
+			// The drop counter is part of the shared set: without its pin the
+			// maps are loaded again, and the recovered config is closed.
+			name:       "drop counter not recovered: loaded",
+			recovered:  map[string]goebpfmaps.BpfMap{TC_CONFIG_MAP_PIN_PATH: recoveredConfig, TCP_RESET_PENDING_MAP_PIN_PATH: recoveredPending},
+			loadMaps:   loadedAll,
+			wantLoad:   true,
+			want:       loadedConfig,
+			wantDrop:   loadedDrop,
+			wantClosed: []int{int(recoveredConfig.MapFD), int(recoveredPending.MapFD)},
+		},
+		{
+			// The caller reloads every pod's programs, so new maps are
+			// safe, and the recovered ones are closed.
+			name:       "reload: loaded, recovered closed",
+			recovered:  allRecovered,
+			reloadMaps: true,
+			loadMaps:   loadedAll,
+			wantLoad:   true,
+			want:       loadedConfig,
+			wantDrop:   loadedDrop,
+			wantClosed: []int{int(recoveredConfig.MapFD), int(recoveredPending.MapFD), int(recoveredDrop.MapFD)},
+		},
+		{
+			name:     "load fails",
+			loadErr:  errors.New("failed to create map"),
+			wantLoad: true,
+			wantErr:  true,
+		},
+		{
+			name:     "binary has no config map",
+			loadMaps: map[string]goebpfmaps.BpfMap{AWS_EVENTS_DROP_COUNT_MAP: loadedDrop},
+			wantLoad: true,
+			wantErr:  true,
+		},
+		{
+			name:     "binary has no drop counter map",
+			loadMaps: map[string]goebpfmaps.BpfMap{TC_CONFIG_MAP: loadedConfig},
+			wantLoad: true,
+			wantErr:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			if tt.wantLoad {
+				mockBpfClient.EXPECT().LoadBpfFileWithCustomData(sharedBinary).Return(nil, tt.loadMaps, tt.loadErr).Times(1)
+			}
+			c := &bpfClient{bpfSDKClient: mockBpfClient, globalMaps: new(sync.Map)}
+			for pinPath, m := range tt.recovered {
+				c.globalMaps.Store(pinPath, m)
+			}
+			closed := recordClosedFDs(t)
+
+			got, gotDrop, err := c.loadTCSharedMaps(tt.reloadMaps)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.wantDrop, gotDrop)
+			assert.Equal(t, tt.wantClosed, *closed, "recovered maps closed")
+		})
+	}
+}
+
+func TestBinaryChanged(t *testing.T) {
+	// binaryChanged reads the binary relative to the working directory, as
+	// the agent does from the image's root.
+	t.Chdir(t.TempDir())
+	binary := TC_SHARED_BINARY
+	require.NoError(t, os.WriteFile(binary, []byte("new"), 0o644))
+	hostDir := "host/"
+	require.NoError(t, os.Mkdir(hostDir, 0o755))
+
+	// No copy on the host yet, as on the first start after an upgrade.
+	assert.True(t, binaryChanged(binary, hostDir), "missing host copy")
+
+	require.NoError(t, os.WriteFile(hostDir+TC_SHARED_BINARY, []byte("new"), 0o644))
+	assert.False(t, binaryChanged(binary, hostDir), "same contents")
+
+	require.NoError(t, os.WriteFile(hostDir+TC_SHARED_BINARY, []byte("old"), 0o644))
+	assert.True(t, binaryChanged(binary, hostDir), "different contents")
+
+	// Neither copy readable compares as unchanged, as the agent has always
+	// treated it, so the node keeps running on its recovered state rather
+	// than reloading every pod's programs from a binary it can't read.
+	require.NoError(t, os.Remove(binary))
+	require.NoError(t, os.Remove(hostDir+TC_SHARED_BINARY))
+	assert.False(t, binaryChanged(binary, hostDir), "both copies missing")
+}
+
+// On warm restart recoverBPFState stores the drop-counter map under its pin path,
+// so loadTCSharedMaps can reuse it. A fresh load still wins over nothing.
+func TestRecoverBPFStatePolicyEventMaps(t *testing.T) {
+	dropMap := goebpfmaps.BpfMap{MapFD: 42}
+	freshDrop := goebpfmaps.BpfMap{MapFD: 77}
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	mockBpfClient.EXPECT().RecoverGlobalMaps().Return(map[string]goebpfmaps.BpfMap{
+		CONNTRACK_MAP_PIN_PATH:                {MapFD: 2},
+		POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH: dropMap,
+	}, nil).AnyTimes()
+	mockBpfClient.EXPECT().RecoverAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{}, nil).AnyTimes()
+
+	client := NewMockBpfClient()
+	_, _, _, _, _, err := client.recoverBPFState(mockTCClient, mockBpfClient, new(sync.Map), client.globalMaps, false, false, false)
+	assert.NoError(t, err)
+
+	got, ok := client.resolveGlobalMap(goebpfmaps.BpfMap{}, false, POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH)
+	assert.True(t, ok)
+	assert.Equal(t, dropMap, got)
+	got, ok = client.resolveGlobalMap(freshDrop, true, POLICY_EVENTS_DROP_COUNT_MAP_PIN_PATH)
+	assert.True(t, ok)
+	assert.Equal(t, freshDrop, got)
+	_, ok = client.resolveGlobalMap(goebpfmaps.BpfMap{}, false, "/sys/fs/bpf/globals/aws/maps/does_not_exist")
+	assert.False(t, ok)
+}
+
+// tcConfig must match struct tc_config in tc_shared.h field for field: both
+// fields are __u32, so the struct is 8 bytes and the agent writes the scope where
+// the datapath reads it.
+func TestTCConfigLayoutMatchesDatapath(t *testing.T) {
+	var c tcConfig
+	assert.Equal(t, uintptr(8), unsafe.Sizeof(c))
+	assert.Equal(t, uintptr(0), unsafe.Offsetof(c.tcpResetOnDeny))
+	assert.Equal(t, uintptr(4), unsafe.Offsetof(c.policyEventScope))
+}
+
+// The tests below attach the agent's compiled TC programs to a veth in a test
+// network namespace. Like the other kernel tests in this package, they need
+// root and the objects from `make build-bpf` (see requireBPFKernelTests).
+
+// enterTestNetns moves the test's thread into a new network namespace with a
+// veth pair whose host side is named hostVeth, until the test ends. netlink
+// works in the calling thread's namespace, so the test must not hand the work
+// to other goroutines.
+func enterTestNetns(t *testing.T, hostVeth string) netlink.Link {
+	t.Helper()
+	runtime.LockOSThread()
+	orig, err := netns.Get()
+	require.NoError(t, err)
+	ns, err := netns.New()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, netns.Set(orig))
+		ns.Close()
+		orig.Close()
+		runtime.UnlockOSThread()
+	})
+	require.NoError(t, netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: hostVeth}, PeerName: "testpeer0"}))
+	link, err := netlink.LinkByName(hostVeth)
+	require.NoError(t, err)
+	require.NoError(t, netlink.LinkSetUp(link))
+	return link
+}
+
+// cniHostVethName is the name the VPC CNI gives a pod's host-side veth, which
+// is the name the agent looks up (utils.GetHostVethName).
+func cniHostVethName(pod types.NamespacedName) string {
+	h := sha1.Sum([]byte(fmt.Sprintf("%s.%s", pod.Namespace, pod.Name)))
+	return POD_VETH_PREFIX + hex.EncodeToString(h[:])[:11]
+}
+
+// hookWatcher is the SDK's TC client, checking the veth's two hooks after
+// every attach or detach. The pod's traffic meets whatever the hooks hold
+// between two calls.
+type hookWatcher struct {
+	tc.BpfTc
+	t    *testing.T
+	link netlink.Link
+	// filters holds, after each call, how many filters each hook had.
+	filters  []hookFilterCounts
+	detaches int
+	replaces map[string]int
+	// fail holds an error for a replace method to return once, without
+	// calling the SDK.
+	fail map[string]error
+}
+
+// hookFilterCounts is the filter count on the hook that carries the pod's
+// ingress program (the veth's TC egress) and on the one that carries its
+// egress program (TC ingress).
+type hookFilterCounts struct {
+	call            string
+	ingress, egress int
+}
+
+func (w *hookWatcher) record(call string) {
+	count := func(hook uint32) int {
+		filters, err := netlink.FilterList(w.link, hook)
+		require.NoError(w.t, err)
+		return len(filters)
+	}
+	w.filters = append(w.filters, hookFilterCounts{call, count(netlink.HANDLE_MIN_EGRESS), count(netlink.HANDLE_MIN_INGRESS)})
+}
+
+func (w *hookWatcher) TCEgressAttach(name string, progFD int, funcName string) error {
+	defer w.record("TCEgressAttach")
+	return w.BpfTc.TCEgressAttach(name, progFD, funcName)
+}
+
+func (w *hookWatcher) TCIngressAttach(name string, progFD int, funcName string) error {
+	defer w.record("TCIngressAttach")
+	return w.BpfTc.TCIngressAttach(name, progFD, funcName)
+}
+
+func (w *hookWatcher) TCEgressReplace(name string, progFD int, funcName string) error {
+	defer w.record("TCEgressReplace")
+	w.replaces["TCEgressReplace"]++
+	if err := w.fail["TCEgressReplace"]; err != nil {
+		delete(w.fail, "TCEgressReplace")
+		return err
+	}
+	return w.BpfTc.TCEgressReplace(name, progFD, funcName)
+}
+
+func (w *hookWatcher) TCIngressReplace(name string, progFD int, funcName string) error {
+	defer w.record("TCIngressReplace")
+	w.replaces["TCIngressReplace"]++
+	if err := w.fail["TCIngressReplace"]; err != nil {
+		delete(w.fail, "TCIngressReplace")
+		return err
+	}
+	return w.BpfTc.TCIngressReplace(name, progFD, funcName)
+}
+
+func (w *hookWatcher) TCEgressDetach(name string) error {
+	defer w.record("TCEgressDetach")
+	w.detaches++
+	return w.BpfTc.TCEgressDetach(name)
+}
+
+func (w *hookWatcher) TCIngressDetach(name string) error {
+	defer w.record("TCIngressDetach")
+	w.detaches++
+	return w.BpfTc.TCIngressDetach(name)
+}
+
+// newAgentClient is a bpfClient as a freshly started agent has it: no record
+// of attached pods, and the pod's programs recovered from their pins.
+func newAgentClient(tcClient tc.BpfTc, podIdentifier string, progs loadedFamily) *bpfClient {
+	contexts := &sync.Map{}
+	contexts.Store(podIdentifier, BPFContext{
+		ingressPgmInfo: goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgFD: progs.ingressFD}},
+		egressPgmInfo:  goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgFD: progs.egressFD}},
+	})
+	return &bpfClient{
+		bpfTCClient:               tcClient,
+		policyEndpointeBPFContext: contexts,
+		ingressPodToProgMap:       &sync.Map{},
+		egressPodToProgMap:        &sync.Map{},
+		ingressProgToPodsMap:      &sync.Map{},
+		egressProgToPodsMap:       &sync.Map{},
+		deletedPods:               &sync.Map{},
+	}
+}
+
+// hookIDs returns the program IDs of the filters on link's two hooks.
+func hookIDs(t *testing.T, link netlink.Link) [2][]uint32 {
+	t.Helper()
+	var ids [2][]uint32
+	for i, hook := range []uint32{netlink.HANDLE_MIN_EGRESS, netlink.HANDLE_MIN_INGRESS} {
+		filters, err := netlink.FilterList(link, hook)
+		require.NoError(t, err)
+		for _, f := range filters {
+			ids[i] = append(ids[i], uint32(f.(*netlink.BpfFilter).Id))
+		}
+	}
+	return ids
+}
+
+// TestReattachAfterRestartKeepsPodFilteredKernel is #790: after an agent
+// restart, the PolicyEndpoint reconcile attaches a policy-selected pod's
+// programs again over the filters the previous agent left. The pod's traffic
+// must stay filtered throughout, so neither hook may be empty at any point.
+func TestReattachAfterRestartKeepsPodFilteredKernel(t *testing.T) {
+	dir, _ := requireBPFKernelTests(t)
+	v4 := family{"v4", netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.1.2:80"),
+		EVENTS_BINARY, TC_EGRESS_BINARY, []string{TC_INGRESS_BINARY}}
+	progs := loadFamily(t, dir, v4, TC_INGRESS_BINARY)
+	pod := types.NamespacedName{Namespace: "default", Name: "reattach-0"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	link := enterTestNetns(t, cniHostVethName(pod))
+	sdkTC := tc.New([]string{POD_VETH_PREFIX, BRANCH_ENI_VETH_PREFIX})
+
+	// The agent before the restart attaches the pod's programs, as on CNI ADD.
+	_, err := newAgentClient(sdkTC, podIdentifier, progs).AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_UNKNOWN, true)
+	require.NoError(t, err)
+	before := hookIDs(t, link)
+	require.Len(t, before[0], 1)
+	require.Len(t, before[1], 1)
+
+	// The restarted agent's reconcile attaches them again.
+	watcher := &hookWatcher{BpfTc: sdkTC, t: t, link: link, replaces: map[string]int{}}
+	_, err = newAgentClient(watcher, podIdentifier, progs).AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_UNKNOWN, false)
+	require.NoError(t, err)
+
+	// The checks below only see TC calls that go through the watcher. If the
+	// re-attach used a method the watcher doesn't wrap, they would check
+	// nothing and pass, so require a watched call on each hook. TCEgress*
+	// calls set the hook with the pod's ingress program, TCIngress* the other.
+	var ingressHookCalls, egressHookCalls int
+	for _, f := range watcher.filters {
+		if strings.HasPrefix(f.call, "TCEgress") {
+			ingressHookCalls++
+		} else {
+			egressHookCalls++
+		}
+	}
+	require.NotZero(t, ingressHookCalls, "no watched TC call set the pod's ingress program")
+	require.NotZero(t, egressHookCalls, "no watched TC call set the pod's egress program")
+
+	for _, f := range watcher.filters {
+		assert.Equal(t, 1, f.ingress, "filters carrying the pod's ingress program after %s", f.call)
+		assert.Equal(t, 1, f.egress, "filters carrying the pod's egress program after %s", f.call)
+	}
+	assert.Zero(t, watcher.detaches, "the pod's filters were detached")
+	assert.Equal(t, map[string]int{"TCEgressReplace": 1, "TCIngressReplace": 1}, watcher.replaces, "each hook replaced once")
+	assert.Equal(t, before, hookIDs(t, link), "the pod runs the same programs after the restart")
+}
+
+func TestPolicyEventDatapathScope(t *testing.T) {
+	tests := []struct {
+		name           string
+		denyOnly       bool
+		acceptConsumed bool
+		wantVal        uint32
+		wantMsg        string
+	}{
+		{"scope all at debug", false, true, POLICY_EVENT_SCOPE_ALL, "Policy event logs scope: all"},
+		{"scope all above debug", false, false, POLICY_EVENT_SCOPE_DENY, "Policy event logs scope: all (ACCEPT events are not emitted: log level is above debug)"},
+		{"scope deny at debug", true, true, POLICY_EVENT_SCOPE_DENY, "Policy event logs scope: deny (ACCEPT events are not emitted)"},
+		{"scope deny above debug", true, false, POLICY_EVENT_SCOPE_DENY, "Policy event logs scope: deny (ACCEPT events are not emitted)"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotVal, gotMsg := policyEventDatapathScope(tt.denyOnly, tt.acceptConsumed)
+			assert.Equal(t, tt.wantVal, gotVal)
+			assert.Equal(t, tt.wantMsg, gotMsg)
+		})
+	}
+}
+
+// progID returns the kernel ID of the program fd refers to.
+func progID(t *testing.T, fd int) uint32 {
+	t.Helper()
+	info, err := goebpfprogs.GetBPFprogInfo(fd)
+	require.NoError(t, err)
+	return info.ID
+}
+
+// TestRetryAfterRollbackReplacesFilterKernel: a failed attach unloads what it
+// loaded but keeps the filter it already replaced, which runs a program the
+// agent no longer has. The retry loads new programs and must leave each hook
+// running them.
+func TestRetryAfterRollbackReplacesFilterKernel(t *testing.T) {
+	dir, _ := requireBPFKernelTests(t)
+	v4 := family{"v4", netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.1.2:80"),
+		EVENTS_BINARY, TC_EGRESS_BINARY, []string{TC_INGRESS_BINARY}}
+	first := loadFamily(t, dir, v4, TC_INGRESS_BINARY)
+	retry := loadFamily(t, dir, v4, TC_INGRESS_BINARY)
+	// The hook checks below tell the two loads apart only by program ID.
+	require.NotEqual(t, progID(t, first.ingressFD), progID(t, retry.ingressFD))
+	require.NotEqual(t, progID(t, first.egressFD), progID(t, retry.egressFD))
+	pod := types.NamespacedName{Namespace: "default", Name: "rollback-0"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	link := enterTestNetns(t, cniHostVethName(pod))
+	recordBPFFS(t)
+
+	// The SDK client returns the loaded programs; only their FDs reach the kernel.
+	loaded := func(direction string, fd int) map[string]goelf.BpfData {
+		data, _ := loadedProgram(t, podIdentifier, direction)
+		pinPath := utils.GetBPFPinPathFromPodIdentifier(podIdentifier, direction)
+		d := data[pinPath]
+		d.Program.ProgFD = fd
+		data[pinPath] = d
+		return data
+	}
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(loaded("ingress", first.ingressFD), nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(loaded("egress", first.egressFD), nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(loaded("ingress", retry.ingressFD), nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(loaded("egress", retry.egressFD), nil, nil),
+	)
+	watcher := &hookWatcher{BpfTc: tc.New([]string{POD_VETH_PREFIX, BRANCH_ENI_VETH_PREFIX}), t: t, link: link,
+		replaces: map[string]int{}, fail: map[string]error{"TCIngressReplace": errors.New("replace failed")}}
+	client, _ := newRaceTestBpfClient(t)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = watcher
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_UNKNOWN, true)
+	require.ErrorContains(t, err, "replace failed")
+	require.False(t, client.HasBPFContext(podIdentifier))
+	require.Equal(t, [2][]uint32{{progID(t, first.ingressFD)}, nil}, hookIDs(t, link), "the rollback keeps the filter it replaced")
+
+	_, err = client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_UNKNOWN, true)
+	require.NoError(t, err)
+	assert.Equal(t, [2][]uint32{{progID(t, retry.ingressFD)}, {progID(t, retry.egressFD)}}, hookIDs(t, link),
+		"each hook must run the retry's program")
+	assert.Zero(t, watcher.detaches)
 }

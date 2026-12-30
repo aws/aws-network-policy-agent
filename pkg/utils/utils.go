@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -45,7 +46,6 @@ var (
 	CATCH_ALL_PROTOCOL   corev1.Protocol = "ANY_IP_PROTOCOL"
 	DENY_ALL_PROTOCOL    corev1.Protocol = "RESERVED_IP_PROTOCOL_NUMBER"
 	DEFAULT_CLUSTER_NAME                 = "k8s-cluster"
-	ErrFileExists                        = "file exists"
 	ErrInvalidFilterList                 = "failed to get filter list"
 	ErrMissingFilter                     = "no active filter to detach"
 )
@@ -60,6 +60,16 @@ var NamespacedBPFMaps = []string{
 	TC_CLUSTER_POLICY_EGRESS_MAP,
 	TC_INGRESS_POD_STATE_MAP,
 	TC_EGRESS_POD_STATE_MAP,
+}
+
+// NamespacedBPFMapsForDirection returns the maps expected in a loaded BPF
+// program for the given direction. Each program only defines its own
+// direction's maps.
+func NamespacedBPFMapsForDirection(direction string) []string {
+	if direction == "egress" {
+		return []string{TC_EGRESS_MAP, TC_CLUSTER_POLICY_EGRESS_MAP, TC_EGRESS_POD_STATE_MAP}
+	}
+	return []string{TC_INGRESS_MAP, TC_CLUSTER_POLICY_INGRESS_MAP, TC_INGRESS_POD_STATE_MAP}
 }
 
 func log() logger.Logger {
@@ -284,6 +294,15 @@ func isPlausibleCronJobUnixMinutesPrefix(digits string, nowMinutes int64) bool {
 	return start <= maxMinutes && end >= cronJobUnixMinutesMin
 }
 
+// GetPodNamespaceFromPodIdentifier returns the namespace of an identifier built by GetPodIdentifier.
+func GetPodNamespaceFromPodIdentifier(podIdentifier string) (string, bool) {
+	i := strings.LastIndex(podIdentifier, "@")
+	if i < 0 {
+		return "", false
+	}
+	return podIdentifier[i+1:], true
+}
+
 // LegacyGetPodIdentifier replicates the pre-fix GetPodIdentifier algorithm
 // with the "-" separator. Used only by the legacy bpffs pin migration to
 // compute what a previously-running agent would have produced for a given
@@ -342,46 +361,55 @@ func GetPodStateBPFMapPinPathFromPodIdentifier(podIdentifier string, direction s
 	return pinPath
 }
 
-func GetPolicyEndpointIdentifier(policyEndpointName, policyNamespace string) string {
-	return policyEndpointName + "/" + policyNamespace
+// GetBPFMapPinPath returns the bpffs pin path for an individual map belonging
+// to a pod load. mapName is a key from NamespacedBPFMaps.
+func GetBPFMapPinPath(podIdentifier, mapName string) string {
+	return BPF_MAPS_PIN_PATH_DIRECTORY + podIdentifier + "_" + mapName
 }
 
-// GetParentNPNameFromPEName derives the parent policy name by stripping the
-// GenerateName suffix. A name with no "-" carries no suffix to strip, so it is
-// returned unchanged rather than slicing on LastIndex's -1 and panicking.
-func GetParentNPNameFromPEName(policyEndpointName string) string {
-	i := strings.LastIndex(policyEndpointName, "-")
-	if i < 0 {
-		return policyEndpointName
-	}
-	return policyEndpointName[:i]
+func GetPolicyEndpointIdentifier(policyEndpointName, policyNamespace string) string {
+	return policyEndpointName + "/" + policyNamespace
 }
 
 func getHostLinkByName(name string) (netlink.Link, error) {
 	return getLinkByNameFunc(name)
 }
 
+// Secondary interfaces try "/" first, then "." for CNI releases before
+// aws/amazon-vpc-cni-k8s#3924. The reverse pairing does not work: a CNI with #3924 and an
+// NPA without this change hashes only the dotted name, so the ADD fails and multi-NIC pods
+// cannot start. A CNI release with #3924 must point nodeAgent.image.tag at an NPA that has
+// this function.
 var GetHostVethName = func(podName, podNamespace string, interfaceIndex int, interfacePrefixes []string) (string, error) {
-	var interfaceName string
 	var errors error
-
+	names := []string{podName}
 	if interfaceIndex > 0 {
-		podName = fmt.Sprintf("%s.%s", podName, strconv.Itoa(interfaceIndex))
+		names = []string{fmt.Sprintf("%s/%d", podName, interfaceIndex), fmt.Sprintf("%s.%d", podName, interfaceIndex)}
 	}
 
-	h := sha1.New()
-	h.Write([]byte(fmt.Sprintf("%s.%s", podNamespace, podName)))
+	for _, name := range names {
+		h := sha1.New()
+		h.Write([]byte(fmt.Sprintf("%s.%s", podNamespace, name)))
+		suffix := hex.EncodeToString(h.Sum(nil))[:11]
 
-	for _, prefix := range interfacePrefixes {
-		interfaceName = fmt.Sprintf("%s%s", prefix, hex.EncodeToString(h.Sum(nil))[:11])
-		if _, err := getHostLinkByName(interfaceName); err == nil {
-			return interfaceName, nil
-		} else {
-			errors = multierror.Append(errors, fmt.Errorf("failed to find link %s: %w", interfaceName, err))
+		var found []string
+		for _, prefix := range interfacePrefixes {
+			interfaceName := fmt.Sprintf("%s%s", prefix, suffix)
+			if _, err := getHostLinkByName(interfaceName); err == nil {
+				found = append(found, interfaceName)
+			} else {
+				errors = multierror.Append(errors, fmt.Errorf("failed to find link %s: %w", interfaceName, err))
+			}
+		}
+		if len(found) == 1 {
+			return found[0], nil
+		}
+		if len(found) > 1 {
+			return "", fmt.Errorf("multiple host interfaces %v for pod %s/%s", found, podNamespace, podName)
 		}
 	}
 
-	log().Errorf("Not found any interface starting with prefixes and the hash. Prefixes searched %v hash %v error %v", interfacePrefixes, hex.EncodeToString(h.Sum(nil))[:11], errors)
+	log().Errorf("Not found any interface starting with prefixes and the hash. Prefixes searched %v pod %s/%s index %d error %v", interfacePrefixes, podNamespace, podName, interfaceIndex, errors)
 	return "", errors
 }
 
@@ -438,7 +466,7 @@ func ComputeTrieValueForCPE(l4Info []L4Rule) []byte {
 		action := deriveActionValueForCPE(l4Entry.Action)
 		priority := l4Entry.Priority*10 + action
 
-		log().Infof("L4 values: protocol: %v startPort: %v endPort: %v action: %v, priority: %v", protocol, startPort, endPort, l4Entry.Action, priority)
+		log().Debugf("L4 values: protocol: %v startPort: %v endPort: %v action: %v, priority: %v", protocol, startPort, endPort, l4Entry.Action, priority)
 		binary.LittleEndian.PutUint32(value[startOffset:startOffset+4], uint32(protocol))
 		startOffset += 4
 		binary.LittleEndian.PutUint32(value[startOffset:startOffset+4], uint32(priority))
@@ -566,13 +594,6 @@ func deriveProtocolValue(l4Info v1alpha1.Port, allowAll, denyAll bool) int {
 	return protocol
 }
 
-func IsFileExistsError(error string) bool {
-	if error == ErrFileExists {
-		return true
-	}
-	return false
-}
-
 func IsInvalidFilterListError(error string) bool {
 	errCode := strings.Split(error, ":")
 	if errCode[0] == ErrInvalidFilterList {
@@ -597,13 +618,16 @@ func IsNodeIP(nodeIP string, ipCidr string) bool {
 	return false
 }
 
+// IsNonHostCIDR reports whether ipAddr is a CIDR covering more than one
+// address: its prefix is shorter than its own family's address length, /32
+// for IPv4 and /128 for IPv6. An IPv6 /32 is a network. It returns false for
+// input that is not a CIDR.
 func IsNonHostCIDR(ipAddr string) bool {
-	ipSplit := strings.Split(ipAddr, "/")
-	//Ignore Catch All IP entry as well
-	if ipSplit[1] != "32" && ipSplit[1] != "128" {
-		return true
+	prefix, err := netip.ParsePrefix(ipAddr)
+	if err != nil {
+		return false
 	}
-	return false
+	return prefix.Bits() < prefix.Addr().BitLen()
 }
 
 func ConvByteArrayToIP(ipInInt uint32) string {
@@ -618,10 +642,6 @@ func ConvIntToIPv4(ipaddr uint32) net.IP {
 	return ip
 }
 
-func ConvIPv4ToInt(ipaddr net.IP) uint32 {
-	return uint32(ipaddr[0])<<24 | uint32(ipaddr[1])<<16 | uint32(ipaddr[2])<<8 | uint32(ipaddr[3])
-}
-
 func ConvIntToIPv4NetworkOrder(ipaddr uint32) net.IP {
 	ip := make(net.IP, 4)
 	binary.BigEndian.PutUint32(ip, ipaddr)
@@ -631,11 +651,6 @@ func ConvIntToIPv4NetworkOrder(ipaddr uint32) net.IP {
 func ConvByteToIPv6(ipaddr [16]byte) net.IP {
 	ip := net.IP(ipaddr[:])
 	return ip
-}
-
-func ConvIPv6ToByte(ipaddr net.IP) []byte {
-	ipaddrBytes := ipaddr.To16()
-	return ipaddrBytes
 }
 
 type ConntrackKeyV6 struct {

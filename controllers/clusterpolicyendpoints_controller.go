@@ -19,7 +19,7 @@ package controllers
 import (
 	"context"
 	"errors"
-	"maps"
+	"fmt"
 	"net"
 	"slices"
 	"sync"
@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
@@ -77,6 +78,8 @@ func NewClusterPolicyEndpointsReconciler(k8sClient client.Client, nodeIP string,
 
 // ClusterPolicyEndpointsReconciler reconciles an ClusterPolicyEndpoint object
 type ClusterPolicyEndpointsReconciler struct {
+	// k8sClient reads ClusterPolicyEndpoints with client.UnsafeDisableDeepCopy: returned objects
+	// are shared with the informer cache and must not be mutated.
 	k8sClient client.Client
 	scheme    *runtime.Scheme
 	nodeIP    string
@@ -84,15 +87,15 @@ type ClusterPolicyEndpointsReconciler struct {
 	// stale ClusterPolicyEndpoint annotations and avoid emitting artificially high
 	// E2E latency on restart
 	trackerStartTime time.Time
-	// lastObservedTriggerTimes maps CPE name (cluster-scoped, so name alone is
-	// unique) to the last last-change-trigger-time annotation value consumed,
-	// so each trigger time is observed at most once
+	// lastObservedTriggerTimes maps a CPE's EndpointRequest to the last
+	// last-change-trigger-time annotation value consumed, so each trigger
+	// time is observed at most once
 	lastObservedTriggerTimes sync.Map
 
-	// Maps pod Identifier to list of ClusterPolicyEndpoint resources
+	// Maps pod Identifier to list of ClusterPolicyEndpoint resources ([]utils.PolicyEndpointRef)
 	podIdentifierToClusterPolicyEndpointMap      sync.Map
 	podIdentifierToClusterPolicyEndpointMapMutex sync.Mutex
-	// Maps ClusterPolicyEndpoint resource with a list of local pods (cluster-scoped)
+	// Maps a ClusterPolicyEndpoint's EndpointRequest to a list of local pods
 	ClusterPolicyEndpointSelectorMap sync.Map
 	// Maps ClusterNetworkPolicy to list of selected pod Identifiers
 	clusterNetworkPolicyToPodIdentifierMap sync.Map
@@ -103,7 +106,7 @@ type ClusterPolicyEndpointsReconciler struct {
 //+kubebuilder:rbac:groups=networking.k8s.aws,resources=clusterpolicyendpoints,verbs=get;list;watch
 //+kubebuilder:rbac:groups=networking.k8s.aws,resources=clusterpolicyendpoints/status,verbs=get
 
-func (r *ClusterPolicyEndpointsReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *ClusterPolicyEndpointsReconciler) Reconcile(ctx context.Context, req EndpointRequest) (ctrl.Result, error) {
 	log().Infof("Received a new reconcile request for ClusterPolicyEndpoint %v", req)
 	if err := r.reconcile(ctx, req); err != nil {
 		log().Errorf("ClusterPolicyEndpoint reconcile error: %v", err)
@@ -112,29 +115,33 @@ func (r *ClusterPolicyEndpointsReconciler) Reconcile(ctx context.Context, req ct
 	return ctrl.Result{}, nil
 }
 
-func (r *ClusterPolicyEndpointsReconciler) reconcile(ctx context.Context, req ctrl.Request) error {
+func (r *ClusterPolicyEndpointsReconciler) reconcile(ctx context.Context, req EndpointRequest) error {
 	ClusterPolicyEndpoint := &policyk8sawsv1.ClusterPolicyEndpoint{}
 	// Cluster-scoped: use only name, no namespace
-	if err := r.k8sClient.Get(ctx, types.NamespacedName{Name: req.Name}, ClusterPolicyEndpoint); err != nil {
+	if err := r.k8sClient.Get(ctx, types.NamespacedName{Name: req.Endpoint.Name}, ClusterPolicyEndpoint, client.UnsafeDisableDeepCopy); err != nil {
 		if apierrors.IsNotFound(err) {
 			return r.cleanUpClusterPolicyEndpoint(ctx, req)
 		}
-		log().Errorf("Unable to get cluster policy endpoint spec for ClusterPolicyendpoint %s: %v", req.Name, err)
+		log().Errorf("Unable to get cluster policy endpoint spec for ClusterPolicyendpoint %s: %v", req.Endpoint.Name, err)
 		return err
 	}
-	if !ClusterPolicyEndpoint.DeletionTimestamp.IsZero() {
+	// A slice now owned by another parent is gone from req.Parent; its new parent has its own request
+	if ClusterPolicyEndpoint.Spec.PolicyRef.Name != req.Parent || !ClusterPolicyEndpoint.DeletionTimestamp.IsZero() {
 		return r.cleanUpClusterPolicyEndpoint(ctx, req)
 	}
 	return r.reconcileClusterPolicyEndpoint(ctx, ClusterPolicyEndpoint)
 }
 
-func (r *ClusterPolicyEndpointsReconciler) cleanUpClusterPolicyEndpoint(ctx context.Context, req ctrl.Request) error {
-	log().Infof("Clean Up ClusterPolicyEndpoint resources for name: %s", req.Name)
+// cleanUpClusterPolicyEndpoint removes the slice's contribution under req.Parent and reprograms
+// the parent's remaining slices. It touches only state recorded under req.Parent, so it is safe
+// to repeat and to run before or after the slice's reconcile under a new parent.
+func (r *ClusterPolicyEndpointsReconciler) cleanUpClusterPolicyEndpoint(ctx context.Context, req EndpointRequest) error {
+	log().Infof("Clean Up ClusterPolicyEndpoint resources for %s under %s", req.Endpoint.Name, req.Parent)
 
-	r.lastObservedTriggerTimes.Delete(req.Name)
+	r.lastObservedTriggerTimes.Delete(req)
 
-	parentCNPName := utils.GetParentNPNameFromPEName(req.Name)
-	resourceName := req.Name
+	parentCNPName := req.Parent
+	resourceName := req.Endpoint.Name
 
 	targetPods, targetPodIdentifiers, podsToBeCleanedUp, parentCPEList, clusterWidePodIdentifiers, err :=
 		r.deriveTargetPodsForParentCNP(ctx, parentCNPName, resourceName)
@@ -142,45 +149,48 @@ func (r *ClusterPolicyEndpointsReconciler) cleanUpClusterPolicyEndpoint(ctx cont
 		return err
 	}
 
-	// Remove the deleted CPE's name from the identifiers whose local pods it tracked. Derive
-	// prunes names only for identifiers that went stale, i.e. ones the parent no longer
-	// selects anywhere, so an identifier still selected via a sibling CPE keeps this name.
-	// Later reconciles read these entries, so the departing name has to be scrubbed here.
-	if existingPods, ok := r.ClusterPolicyEndpointSelectorMap.Load(resourceName); ok {
+	// Remove the deleted CPE's entry from the identifiers whose local pods it tracked under this
+	// parent. Derive prunes entries only for identifiers that went stale, i.e. ones the parent no
+	// longer selects anywhere, so an identifier still selected via a sibling CPE keeps this entry.
+	// Later reconciles read these entries, so the departing one has to be scrubbed here.
+	//
+	// A retry may see a smaller set than the first pass did. If the object no longer exists, it will have the pods that failed cleanup
+	// and if the object still exists, it will have all the target pods.
+	// and DeletePolicyEndpointFromPodIdentifierMap is idempotent either way.
+	if existingPods, ok := r.ClusterPolicyEndpointSelectorMap.Load(req); ok {
 		for _, pod := range existingPods.([]npatypes.Pod) {
 			podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
-			utils.DeletePolicyEndpointFromPodIdentifierMap(&r.podIdentifierToClusterPolicyEndpointMap, &r.podIdentifierToClusterPolicyEndpointMapMutex, podIdentifier, resourceName)
+			utils.DeletePolicyEndpointFromPodIdentifierMap(&r.podIdentifierToClusterPolicyEndpointMap, &r.podIdentifierToClusterPolicyEndpointMapMutex, podIdentifier,
+				utils.PolicyEndpointRef{Name: resourceName, Parent: parentCNPName})
 		}
 	}
 
 	log().Infof("cleanUpClusterPolicyEndpoint: Pods to cleanup - %d and Pods to be updated - %d", len(podsToBeCleanedUp), len(targetPods))
 
-	_, updateErr := r.updateClusterPolicyEnforcementStatusForPods(ctx, req.Name, targetPods, targetPodIdentifiers, false)
+	_, _, updateErr := r.updateClusterPolicyEnforcementStatusForPods(ctx, parentCNPName, targetPods, targetPodIdentifiers, false)
 	if updateErr != nil {
-		log().Errorf("failed to update cluster policy bpf probes for policy endpoint %s : %v", req.Name, updateErr)
+		log().Errorf("failed to update cluster policy bpf probes for policy endpoint %s : %v", resourceName, updateErr)
 	}
-	failedCleanups, cleanupErr := r.updateClusterPolicyEnforcementStatusForPods(ctx, req.Name, podsToBeCleanedUp, targetPodIdentifiers, true)
+	failedCleanups, _, cleanupErr := r.updateClusterPolicyEnforcementStatusForPods(ctx, parentCNPName, podsToBeCleanedUp, targetPodIdentifiers, true)
 	if cleanupErr != nil {
-		log().Errorf("failed to clean up cluster policy bpf probes for policy endpoint %s : %v", req.Name, cleanupErr)
+		log().Errorf("failed to clean up cluster policy bpf probes for policy endpoint %s : %v", resourceName, cleanupErr)
 	}
 
 	// Same tracking as reconcileClusterPolicyEndpoint.
-	trackedPods := append(slices.Clone(targetPods), failedCleanups...)
-	trackedPodIdentifiers := maps.Clone(clusterWidePodIdentifiers)
-	for _, pod := range failedCleanups {
-		trackedPodIdentifiers[utils.GetPodIdentifier(pod.Name, pod.Namespace)] = true
-	}
-	r.commitClusterPolicyEndpointState(resourceName, trackedPods, trackedPodIdentifiers, parentCPEList)
+	trackedPods, trackedPodIdentifiers := trackFailedCleanups(targetPods, failedCleanups, clusterWidePodIdentifiers)
+	r.commitClusterPolicyEndpointState(parentCNPName, trackedPods, trackedPodIdentifiers, parentCPEList)
 
 	// Until every cleanup succeeds, the deleted CPE's entry holds the ones that failed, so the
 	// retry repeats only those. If the CPE is in parentCPEList (its deletion is in progress,
 	// or it is the parent's last CPE), the commit above has already written its entry.
 	err = errors.Join(updateErr, cleanupErr)
 	if !slices.Contains(parentCPEList, resourceName) {
-		if err != nil {
-			r.ClusterPolicyEndpointSelectorMap.Store(resourceName, failedCleanups)
+		// Gate on the failures themselves, not on err: updateErr can be set with nothing owed
+		// a cleanup, and storing an empty set would leave an entry keyed by a deleted CPE.
+		if len(failedCleanups) > 0 {
+			r.ClusterPolicyEndpointSelectorMap.Store(req, failedCleanups)
 		} else {
-			r.ClusterPolicyEndpointSelectorMap.Delete(resourceName)
+			r.ClusterPolicyEndpointSelectorMap.Delete(req)
 		}
 	}
 	return err
@@ -200,49 +210,74 @@ func (r *ClusterPolicyEndpointsReconciler) reconcileClusterPolicyEndpoint(ctx co
 
 	// Programming runs whether or not cleanup succeeded, so a failing cleanup does not hold
 	// back the other pods this CPE selects.
-	failedCleanups, cleanupErr := r.updateClusterPolicyEnforcementStatusForPods(ctx, ClusterPolicyEndpoint.Name, podsToBeCleanedUp, targetPodIdentifiers, false)
+	failedCleanups, cleaned, cleanupErr := r.updateClusterPolicyEnforcementStatusForPods(ctx, parentCNPName, podsToBeCleanedUp, targetPodIdentifiers, false)
 	if cleanupErr != nil {
 		log().Errorf("failed to update cluster policy enforcement status for existing pods: %v", cleanupErr)
 	}
 
 	// Track the pods programmed below, so they can be cleaned up later, and the pods whose
 	// cleanup failed, so the retry and the CPE delete flow still find them.
-	trackedPods := append(slices.Clone(targetPods), failedCleanups...)
-	trackedPodIdentifiers := maps.Clone(clusterWidePodIdentifiers)
-	for _, pod := range failedCleanups {
-		trackedPodIdentifiers[utils.GetPodIdentifier(pod.Name, pod.Namespace)] = true
-	}
-	r.commitClusterPolicyEndpointState(resourceName, trackedPods, trackedPodIdentifiers, parentCPEList)
+	trackedPods, trackedPodIdentifiers := trackFailedCleanups(targetPods, failedCleanups, clusterWidePodIdentifiers)
+	r.commitClusterPolicyEndpointState(parentCNPName, trackedPods, trackedPodIdentifiers, parentCPEList)
 
+	programmed := 0
+	skipped := 0
 	var programmingErr error
 	for podIdentifier := range targetPodIdentifiers {
-		ingressRules, egressRules, err := r.deriveClusterPolicyIngressAndEgressFirewallRules(ctx, podIdentifier, ClusterPolicyEndpoint.Name, false)
+		ingressRules, egressRules, err := r.deriveClusterPolicyIngressAndEgressFirewallRules(ctx, podIdentifier, parentCNPName, false)
 		if err != nil {
 			log().Errorf("Error Parsing cluster policy Endpoint resource %s for podIdentifier %s: %v", ClusterPolicyEndpoint.Name, podIdentifier, err)
 			programmingErr = errors.Join(programmingErr, err)
 			continue
 		}
-		if err := r.configureClusterPolicyBPFProbes(podIdentifier, targetPods, ingressRules, egressRules); err != nil {
+		result, err := r.configureClusterPolicyBPFProbes(podIdentifier, targetPods, ingressRules, egressRules)
+		switch {
+		case err != nil:
+			// Checked before the skip case: a skip travels in result, not in err, so a real
+			// failure is never mistaken for one. On this path a masked failure can leave a
+			// required Deny rule unapplied, so it must reach the requeue.
 			log().Errorf("Error configuring Cluster Policy eBPF Probes for podIdentifier %s: %v", podIdentifier, err)
 			programmingErr = errors.Join(programmingErr, err)
+		case result.programmed:
+			programmed++
+		case result.skipped > 0:
+			// Retrying cannot resolve this, so do not report it as a failure.
+			skipped += result.skipped
+			log().Warnf("Skipped cluster policy eBPF programming for podIdentifier %s: %d pod(s) cannot attach yet",
+				podIdentifier, result.skipped)
+		default:
+			log().Debugf("No cluster policy eBPF programming needed for podIdentifier %s on this node", podIdentifier)
 		}
 	}
 
-	// Latency is recorded only for a pass whose cleanup succeeded, so the retry after a failed
-	// cleanup measures the change. A programming error consumes the annotation without
-	// recording a sample.
-	if cleanupErr == nil {
-		r.observeClusterPolicyProgrammingLatency(ClusterPolicyEndpoint, programmingErr == nil)
+	// See the PolicyEndpoint path for why this is three-way rather than a bool. A failing
+	// pass defers, a pass that wrote something records, and a pass with nothing to do on this
+	// node consumes the trigger without a sample so a later resync cannot report the age of
+	// the annotation as programming latency. Cleanup writes count as work.
+	outcome := programmingNoWork
+	switch {
+	case cleanupErr != nil || programmingErr != nil:
+		outcome = programmingDeferred
+	case programmed > 0 || cleaned > 0:
+		outcome = programmingLanded
+	case skipped > 0:
+		// Deferred rather than consumed: see the PolicyEndpoint path. These pods are local
+		// and a later pass can still program them.
+		outcome = programmingDeferred
 	}
+	r.observeClusterPolicyProgrammingLatency(ClusterPolicyEndpoint, outcome)
 
 	return errors.Join(cleanupErr, programmingErr)
 }
 
 // observeClusterPolicyProgrammingLatency emits the E2E latency histogram from
-// the last-change-trigger-time annotation. Each annotation value is consumed
-// at most once per CPE, even when the observation is suppressed (programming
-// failure, clock skew), so stale rewrites/resyncs/relists never re-observe it.
-func (r *ClusterPolicyEndpointsReconciler) observeClusterPolicyProgrammingLatency(cpe *policyk8sawsv1.ClusterPolicyEndpoint, programmingSucceeded bool) {
+// the last-change-trigger-time annotation. Each annotation value is observed at
+// most once per CPE: it is consumed once the change has landed, so stale
+// rewrites/resyncs/relists never re-observe it.
+//
+// A pass that has not landed the change leaves the annotation unconsumed, so the
+// later pass that does land it reports the full time including any retry delay.
+func (r *ClusterPolicyEndpointsReconciler) observeClusterPolicyProgrammingLatency(cpe *policyk8sawsv1.ClusterPolicyEndpoint, outcome policyProgrammingOutcome) {
 	if cpe.Annotations == nil {
 		return
 	}
@@ -258,14 +293,23 @@ func (r *ClusterPolicyEndpointsReconciler) observeClusterPolicyProgrammingLatenc
 	if !triggerTime.After(r.trackerStartTime) {
 		return
 	}
-	if prev, ok := r.lastObservedTriggerTimes.Load(cpe.Name); ok && prev.(string) == triggerTimeStr {
+	cpeKey := EndpointRequest{Endpoint: types.NamespacedName{Name: cpe.Name}, Parent: cpe.Spec.PolicyRef.Name}
+	if prev, ok := r.lastObservedTriggerTimes.Load(cpeKey); ok && prev.(string) == triggerTimeStr {
 		return
 	}
-	// Consume before the suppression checks below: a suppressed observation
-	// must never be re-emitted (inflated) by a later resync of the same annotation.
-	r.lastObservedTriggerTimes.Store(cpe.Name, triggerTimeStr)
-	if !programmingSucceeded {
-		log().Debugf("Skipping E2E cluster policy programming latency for CPE %s: programming failed", cpe.Name)
+	if outcome == programmingDeferred {
+		// Left unconsumed on purpose: the pass that lands the change observes it.
+		log().Debugf("Deferring E2E cluster policy programming latency for CPE %s: change has not landed yet", cpe.Name)
+		return
+	}
+	// Consume before the suppression check below: the change has landed, so a
+	// clock-skew-suppressed observation must not be re-emitted (inflated) by a
+	// later resync of the same annotation.
+	r.lastObservedTriggerTimes.Store(cpeKey, triggerTimeStr)
+	if outcome == programmingNoWork {
+		// Consumed without measuring: nothing on this node implements this change, so any
+		// elapsed time here is the age of the annotation, not programming latency.
+		log().Debugf("No local work for CPE %s: consuming trigger without a latency sample", cpe.Name)
 		return
 	}
 	latency := time.Since(triggerTime).Seconds()
@@ -278,42 +322,28 @@ func (r *ClusterPolicyEndpointsReconciler) observeClusterPolicyProgrammingLatenc
 	log().Debugf("E2E cluster policy programming latency: %.3fs for CPE %s", latency, cpe.Name)
 }
 
-func (r *ClusterPolicyEndpointsReconciler) configureClusterPolicyBPFProbes(podIdentifier string, targetPods []npatypes.Pod, ingressRules, egressRules []fwrp.EbpfFirewallRules) error {
-
-	for _, pod := range targetPods {
-		currentPodIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
-		if currentPodIdentifier != podIdentifier {
-			continue
-		}
-
-		// podConfirmedLive=false: PolicyEndpoints can still list pods already deleted from this node.
-		_, err := r.ebpfClient.AttacheBPFProbes(pod.NamespacedName, podIdentifier, ebpf.INTERFACE_COUNT_UNKNOWN, false)
-		if err != nil {
-			log().Errorf("Failed to attach eBPF probes for pod %s namespace %s : %v", pod.Name, pod.Namespace, err)
-			return err
-		}
-		log().Infof("Successfully attached required eBPF probes for pod: %s in namespace %s", pod.Name, pod.Namespace)
-	}
+func (r *ClusterPolicyEndpointsReconciler) configureClusterPolicyBPFProbes(podIdentifier string, targetPods []npatypes.Pod, ingressRules, egressRules []fwrp.EbpfFirewallRules) (probeConfigResult, error) {
+	attached, configureProbesErr := attachProbesForIdentifier(r.ebpfClient, podIdentifier, targetPods)
+	result := probeConfigResult{skipped: attached.skipped}
 
 	// AttacheBPFProbes skips pods already deleted from the node, so the CPE can still list a
-	// pod that has no programs here. There is nothing to program until a new pod attaches.
+	// pod that has no programs here. There is nothing to program until a new pod attaches, so
+	// this returns without programmed set rather than claiming work it did not do.
 	if !r.ebpfClient.HasBPFContext(podIdentifier) {
 		log().Debugf("Skipping cluster policy programming for podIdentifier %s: no eBPF context registered", podIdentifier)
-		return nil
+		return result, configureProbesErr
 	}
 
-	err := r.updateClusterPolicyBPFMaps(podIdentifier, ingressRules, egressRules)
-	if err != nil {
-		log().Errorf("cluster policy Map updates failed for podIdentifier %s: %v", podIdentifier, err)
-		return err
+	// Program whatever did attach. updateClusterPolicyBPFMaps logs its own failure, and the
+	// returned error is logged again by the caller, so it is not logged a third time here.
+	if err := r.updateClusterPolicyBPFMaps(podIdentifier, ingressRules, egressRules); err != nil {
+		return result, errors.Join(configureProbesErr, fmt.Errorf("cluster policy map updates failed for podIdentifier %s: %w", podIdentifier, err))
 	}
-
-	return nil
+	result.programmed = true
+	return result, configureProbesErr
 }
 
 func (r *ClusterPolicyEndpointsReconciler) updateClusterPolicyBPFMaps(podIdentifier string, ingressRules, egressRules []fwrp.EbpfFirewallRules) error {
-
-	state := ebpf.POLICIES_APPLIED
 
 	err := r.ebpfClient.UpdateClusterPolicyEbpfMaps(podIdentifier, ingressRules, egressRules)
 	if err != nil {
@@ -321,13 +351,20 @@ func (r *ClusterPolicyEndpointsReconciler) updateClusterPolicyBPFMaps(podIdentif
 		return err
 	}
 
-	if len(ingressRules) == 0 && len(egressRules) == 0 {
-		// Default state for cluster network policies when no rules are applied
-		state = ebpf.DEFAULT_ALLOW
+	// The cluster tier passes on an empty cp map regardless of this state; it only feeds the
+	// conntrack value. Keeping an empty direction at DEFAULT_ALLOW makes that value change when
+	// the direction first gets rules, so established flows are re-evaluated instead of riding
+	// their old verdict.
+	ingressState := ebpf.POLICIES_APPLIED
+	if len(ingressRules) == 0 {
+		ingressState = ebpf.DEFAULT_ALLOW
+	}
+	egressState := ebpf.POLICIES_APPLIED
+	if len(egressRules) == 0 {
+		egressState = ebpf.DEFAULT_ALLOW
 	}
 
-	err = r.ebpfClient.UpdatePodStateEbpfMaps(podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, state, true, true)
-	if err != nil {
+	if err = ebpf.WritePodState(r.ebpfClient, podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ingressState, egressState); err != nil {
 		log().Errorf("Cluster Policy pod state maps update(s) failed for podIdentifier %s: %v", podIdentifier, err)
 		return err
 	}
@@ -345,33 +382,79 @@ func (r *ClusterPolicyEndpointsReconciler) updateClusterPolicyBPFMaps(podIdentif
 	return nil
 }
 
-func (r *ClusterPolicyEndpointsReconciler) deriveClusterPolicyIngressAndEgressFirewallRules(ctx context.Context, podIdentifier string, resourceName string, isDeleteFlow bool) ([]fwrp.EbpfFirewallRules, []fwrp.EbpfFirewallRules, error) {
+// clusterPolicyTargetGroups returns the groups this podIdentifier belongs to, each scoped to its
+// parent policy. An empty result means the pod only appears in ungrouped ClusterPolicyEndpoints,
+// which is every cluster whose controller does not group.
+func (r *ClusterPolicyEndpointsReconciler) clusterPolicyTargetGroups(ctx context.Context,
+	refs []utils.PolicyEndpointRef, podIdentifier string) map[string]struct{} {
+	groups := make(map[string]struct{})
+	cpe := &policyk8sawsv1.ClusterPolicyEndpoint{}
+	for _, ref := range refs {
+		// Cluster-scoped: no namespace
+		if err := r.k8sClient.Get(ctx, types.NamespacedName{Name: ref.Name}, cpe, client.UnsafeDisableDeepCopy); err != nil {
+			continue
+		}
+		// Same guard as the rule loop: the name may have been reused under another parent.
+		if cpe.Spec.TargetGroup == "" || cpe.Spec.PolicyRef.Name != ref.Parent {
+			continue
+		}
+		for _, p := range cpe.Spec.PodSelectorEndpoints {
+			if utils.GetPodIdentifier(p.Name, p.Namespace) == podIdentifier {
+				groups[targetGroupKey(cpe.Spec.PolicyRef.Name, cpe.Spec.TargetGroup)] = struct{}{}
+				break
+			}
+		}
+	}
+	return groups
+}
+
+func (r *ClusterPolicyEndpointsReconciler) deriveClusterPolicyIngressAndEgressFirewallRules(ctx context.Context, podIdentifier string, parentCNPName string, isDeleteFlow bool) ([]fwrp.EbpfFirewallRules, []fwrp.EbpfFirewallRules, error) {
 
 	var clusterPolicyIngressRules, clusterPolicyEgressRules []fwrp.EbpfFirewallRules
 	currentCPE := &policyk8sawsv1.ClusterPolicyEndpoint{}
 
 	if ClusterPolicyEndpointList, ok := r.podIdentifierToClusterPolicyEndpointMap.Load(podIdentifier); ok {
-		log().Infof("Total number of ClusterPolicyEndpoint resources for podIdentifier %s are %d", podIdentifier, len(ClusterPolicyEndpointList.([]string)))
-		for _, ClusterPolicyEndpointResource := range ClusterPolicyEndpointList.([]string) {
+		refs := ClusterPolicyEndpointList.([]utils.PolicyEndpointRef)
+		log().Infof("Total number of ClusterPolicyEndpoint resources for podIdentifier %s are %d", podIdentifier, len(refs))
+		// Derived fresh every time rather than tracked, so a stale map entry for a group this pod
+		// has since left cannot contribute rules.
+		targetGroups := r.clusterPolicyTargetGroups(ctx, refs, podIdentifier)
+		for _, ref := range refs {
 			// Cluster-scoped: no namespace
-			cpeNamespacedName := types.NamespacedName{Name: ClusterPolicyEndpointResource}
+			cpeNamespacedName := types.NamespacedName{Name: ref.Name}
 
-			if isDeleteFlow {
-				deletedCPEParentCNPName := utils.GetParentNPNameFromPEName(resourceName)
-				currentCPEParentCNPName := utils.GetParentNPNameFromPEName(ClusterPolicyEndpointResource)
-				if deletedCPEParentCNPName == currentCPEParentCNPName {
-					log().Debugf("CPE belongs to same CNP. Ignore and move on since it's a delete flow deletedCPE %s currentCPE %s", resourceName, ClusterPolicyEndpointResource)
-					continue
-				}
-			}
-
-			if err := r.k8sClient.Get(ctx, cpeNamespacedName, currentCPE); err != nil {
+			if err := r.k8sClient.Get(ctx, cpeNamespacedName, currentCPE, client.UnsafeDisableDeepCopy); err != nil {
 				if apierrors.IsNotFound(err) {
 					continue
 				}
 				return nil, nil, err
 			}
 
+			// The name was reused under another parent; this entry's cleanup is still pending
+			if currentCPE.Spec.PolicyRef.Name != ref.Parent {
+				continue
+			}
+
+			if isDeleteFlow && ref.Parent == parentCNPName {
+				log().Debugf("CPE belongs to same CNP. Ignore and move on since it's a delete flow parentCNP %s currentCPE %s", parentCNPName, ref.Name)
+				continue
+			}
+
+			// A grouped ClusterPolicyEndpoint applies only to its own group's pods, matched
+			// within its own policy. Ungrouped ones always apply, as before this field existed.
+			if currentCPE.Spec.TargetGroup != "" {
+				if _, ok := targetGroups[targetGroupKey(currentCPE.Spec.PolicyRef.Name, currentCPE.Spec.TargetGroup)]; !ok {
+					log().Debugf("Skipping CPE %s: target group %s of policy %s does not contain podIdentifier %s",
+						ref.Name, currentCPE.Spec.TargetGroup, currentCPE.Spec.PolicyRef.Name, podIdentifier)
+					continue
+				}
+			}
+
+			// currentCPE is shared with the informer cache (UnsafeDisableDeepCopy). slices.Clip
+			// makes appends to L4Info reallocate, but its existing elements, and the
+			// Protocol/Port/EndPort pointers inside each Port, still belong to the cache: rule
+			// processing must treat them as read-only. Guarded by
+			// TestFirewallRuleDerivation_LeavesCachedObjectsUnchanged.
 			for _, endPointInfo := range currentCPE.Spec.Ingress {
 				priority := int(currentCPE.Spec.Priority)
 				if currentCPE.Spec.Tier == policyk8sawsv1.BaselineTier {
@@ -381,7 +464,7 @@ func (r *ClusterPolicyEndpointsReconciler) deriveClusterPolicyIngressAndEgressFi
 					Priority: priority,
 					Action:   endPointInfo.Action,
 					IPCidr:   endPointInfo.CIDR,
-					L4Info:   endPointInfo.Ports,
+					L4Info:   slices.Clip(endPointInfo.Ports),
 				})
 			}
 
@@ -406,7 +489,7 @@ func (r *ClusterPolicyEndpointsReconciler) deriveClusterPolicyIngressAndEgressFi
 					Action:     endPointInfo.Action,
 					DomainName: string(endPointInfo.DomainName),
 					IPCidr:     endPointInfo.CIDR,
-					L4Info:     endPointInfo.Ports,
+					L4Info:     slices.Clip(endPointInfo.Ports),
 				})
 			}
 			log().Infof("Total no.of clusterPolicy ingressRules %d egressRules %d", len(clusterPolicyIngressRules), len(clusterPolicyEgressRules))
@@ -415,7 +498,7 @@ func (r *ClusterPolicyEndpointsReconciler) deriveClusterPolicyIngressAndEgressFi
 	return clusterPolicyIngressRules, clusterPolicyEgressRules, nil
 }
 
-// deriveTargetPodsForParentCNP scrubs the parent's CPEs out of every stale identifier's
+// deriveTargetPodsForParentCNP scrubs the parent's entries out of every stale identifier's
 // podIdentifierToClusterPolicyEndpointMap entry so cleanupClusterPolicyPod's presence check
 // only sees sibling CPEs from OTHER parents. Leaves ClusterPolicyEndpointSelectorMap and
 // clusterNetworkPolicyToPodIdentifierMap untouched for the caller to commit via
@@ -442,7 +525,7 @@ func (r *ClusterPolicyEndpointsReconciler) deriveTargetPodsForParentCNP(ctx cont
 			return cpe.Name
 		})
 		for _, currentCPE := range parentCPEObjects {
-			currentTargetPods, currentPodIdentifiers, currentClusterwidePodIdentifiers := r.deriveClusterPolicyTargetPods(&currentCPE, parentCPEList)
+			currentTargetPods, currentPodIdentifiers, currentClusterwidePodIdentifiers := r.deriveClusterPolicyTargetPods(&currentCPE, parentCNPName, parentCPEList)
 			newTargetPods = append(newTargetPods, currentTargetPods...)
 			for pid := range currentPodIdentifiers {
 				podIdentifiers[pid] = true
@@ -453,37 +536,29 @@ func (r *ClusterPolicyEndpointsReconciler) deriveTargetPodsForParentCNP(ctx cont
 		}
 	}
 
-	// parentCNPName is derived from the resource name to maintain consistency with the read and write operations on Maps
-	parentCNPName = utils.GetParentNPNameFromPEName(resourceName)
 	stalePodIdentifiers = utils.DeriveStalePodIdentifiers(&r.clusterNetworkPolicyToPodIdentifierMap, parentCNPName, clusterWidePodIdentifiers)
 
 	// Commit records the parent's pods under every one of its CPEs, so a CPE reconciled before
 	// it has an entry of its own, such as a new slice, finds them under a sibling.
 	for _, cpeName := range lo.Uniq(append([]string{resourceName}, parentCPEList...)) {
-		if existingPods, ok := r.ClusterPolicyEndpointSelectorMap.Load(cpeName); ok {
+		key := EndpointRequest{Endpoint: types.NamespacedName{Name: cpeName}, Parent: parentCNPName}
+		if existingPods, ok := r.ClusterPolicyEndpointSelectorMap.Load(key); ok {
 			currentPods = append(currentPods, existingPods.([]npatypes.Pod)...)
 		}
 	}
-	currentPods = lo.Uniq(currentPods)
+	// Dedupe on identity, not on the whole struct: the same pod can be recorded under two
+	// slices with different PodIPs (a StatefulSet pod keeps its name across recreation but
+	// not its address), and GetPodListToBeCleanedUp matches on NamespacedName, so both copies
+	// would land in podsToBeCleanedUp and the pod would be cleaned up twice.
+	currentPods = lo.UniqBy(currentPods, func(pod npatypes.Pod) types.NamespacedName {
+		return pod.NamespacedName
+	})
 
-	// Prune by exact ClusterPolicyEndpoint name rather than by derived parent CNP name.
-	// GetParentNPNameFromPEName is lossy under GenerateName truncation, so a parent-wide
-	// match can drop a different CNP's slices -- and for cluster policies those carry Deny
-	// rules. Exact names can only ever under-delete.
-	//
-	// The live list alone is not sufficient: a stale identifier still holds the slice names
-	// from the reconcile that last selected it, and the CPE being deleted is by definition no
-	// longer in the live list. Prune against the live slices PLUS resourceName, which on the
-	// delete path is the departing CPE's own name (and is already a member of parentCPEList
-	// on the reconcile path, making it a no-op).
-	pruneNames := parentCPEList
-	if !slices.Contains(pruneNames, resourceName) {
-		pruneNames = append(slices.Clone(parentCPEList), resourceName)
-	}
+	// A stale identifier still holds the slices from the reconcile that last selected it,
+	// including deleted ones and ones whose names moved to another parent, so drop every entry
+	// of this parent rather than only its live slices
 	for _, podIdentifier := range stalePodIdentifiers {
-		for _, cpeName := range pruneNames {
-			utils.DeletePolicyEndpointFromPodIdentifierMap(&r.podIdentifierToClusterPolicyEndpointMap, &r.podIdentifierToClusterPolicyEndpointMapMutex, podIdentifier, cpeName)
-		}
+		utils.DeleteParentFromPodIdentifierMap(&r.podIdentifierToClusterPolicyEndpointMap, &r.podIdentifierToClusterPolicyEndpointMapMutex, podIdentifier, parentCNPName)
 	}
 
 	if len(currentPods) > 0 {
@@ -492,7 +567,7 @@ func (r *ClusterPolicyEndpointsReconciler) deriveTargetPodsForParentCNP(ctx cont
 	return newTargetPods, podIdentifiers, podsToBeCleanedUp, parentCPEList, clusterWidePodIdentifiers, nil
 }
 
-func (r *ClusterPolicyEndpointsReconciler) deriveClusterPolicyTargetPods(ClusterPolicyEndpoint *policyk8sawsv1.ClusterPolicyEndpoint, parentCPEList []string) ([]npatypes.Pod, map[string]bool, map[string]bool) {
+func (r *ClusterPolicyEndpointsReconciler) deriveClusterPolicyTargetPods(ClusterPolicyEndpoint *policyk8sawsv1.ClusterPolicyEndpoint, parentCNPName string, parentCPEList []string) ([]npatypes.Pod, map[string]bool, map[string]bool) {
 	var targetPods []npatypes.Pod
 	podIdentifiers := make(map[string]bool)
 	clusterwidePodIdentifiers := make(map[string]bool)
@@ -505,26 +580,39 @@ func (r *ClusterPolicyEndpointsReconciler) deriveClusterPolicyTargetPods(Cluster
 			targetPods = append(targetPods, npatypes.Pod{NamespacedName: types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, PodIP: pod.PodIP})
 			podIdentifiers[podIdentifier] = true
 		}
-		utils.UpdatePodIdentifierToPolicyEndpointMap(&r.podIdentifierToClusterPolicyEndpointMap, &r.podIdentifierToClusterPolicyEndpointMapMutex, podIdentifier, parentCPEList)
+		utils.UpdatePodIdentifierToPolicyEndpointMap(&r.podIdentifierToClusterPolicyEndpointMap, &r.podIdentifierToClusterPolicyEndpointMapMutex, podIdentifier, parentCNPName, parentCPEList)
 	}
 	return targetPods, podIdentifiers, clusterwidePodIdentifiers
 }
 
 // updateClusterPolicyEnforcementStatusForPods returns the pods whose cleanup failed.
-func (r *ClusterPolicyEndpointsReconciler) updateClusterPolicyEnforcementStatusForPods(ctx context.Context, ClusterPolicyEndpointName string, cleanupPods []npatypes.Pod, podIdentifiers map[string]bool, isDeleteFlow bool) ([]npatypes.Pod, error) {
+//
+// Despite the name, this is not cleanup-only: cleanUpClusterPolicyEndpoint also calls it on
+// targetPods, the pods the parent policy still selects. For those, cleanupClusterPolicyPod
+// re-derives the surviving rules and reprograms them, which is what drops the departing
+// slice's contribution while leaving the rest of the parent's policy in place.
+func (r *ClusterPolicyEndpointsReconciler) updateClusterPolicyEnforcementStatusForPods(ctx context.Context, parentCNPName string, cleanupPods []npatypes.Pod, podIdentifiers map[string]bool, isDeleteFlow bool) ([]npatypes.Pod, int, error) {
 	var failed []npatypes.Pod
 	var err error
+	cleaned := 0
 	for _, cleanupPod := range cleanupPods {
-		if cleanupErr := r.cleanupClusterPolicyPod(ctx, cleanupPod, ClusterPolicyEndpointName, isDeleteFlow); cleanupErr != nil {
+		wrote, cleanupErr := r.cleanupClusterPolicyPod(ctx, cleanupPod, parentCNPName, isDeleteFlow)
+		if cleanupErr != nil {
 			log().Errorf("Cluster Policy Cleanup/Update unsuccessful for Pod Name: %s Namespace: %s ", cleanupPod.Name, cleanupPod.Namespace)
 			failed = append(failed, cleanupPod)
 			err = errors.Join(err, cleanupErr)
+			continue
+		}
+		if wrote {
+			cleaned++
 		}
 	}
-	return failed, err
+	return failed, cleaned, err
 }
 
-func (r *ClusterPolicyEndpointsReconciler) cleanupClusterPolicyPod(ctx context.Context, targetPod npatypes.Pod, clusterPolicyEndpoint string, isDeleteFlow bool) error {
+// cleanupClusterPolicyPod reports whether it wrote any map, so a cleanup that did real work
+// is told apart from one that found nothing on this node.
+func (r *ClusterPolicyEndpointsReconciler) cleanupClusterPolicyPod(ctx context.Context, targetPod npatypes.Pod, parentCNPName string, isDeleteFlow bool) (bool, error) {
 	podIdentifier := utils.GetPodIdentifier(targetPod.Name, targetPod.Namespace)
 
 	// The map consulted below is populated for pods on every node, so it cannot tell us
@@ -532,62 +620,60 @@ func (r *ClusterPolicyEndpointsReconciler) cleanupClusterPolicyPod(ctx context.C
 	// and every write below needs it, so when it is gone there is nothing here to clean up.
 	if !r.ebpfClient.HasBPFContext(podIdentifier) {
 		log().Debugf("Skipping cluster policy cleanup for podIdentifier %s: no eBPF context registered", podIdentifier)
-		return nil
+		return false, nil
 	}
 
 	if _, ok := r.podIdentifierToClusterPolicyEndpointMap.Load(podIdentifier); ok {
 		// A sibling CPE (from this or another parent CNP) still targets the identifier —
 		// recompute rules from what remains.
-		ingressRules, egressRules, err := r.deriveClusterPolicyIngressAndEgressFirewallRules(ctx, podIdentifier, clusterPolicyEndpoint, isDeleteFlow)
+		ingressRules, egressRules, err := r.deriveClusterPolicyIngressAndEgressFirewallRules(ctx, podIdentifier, parentCNPName, isDeleteFlow)
 		if err != nil {
-			log().Errorf("Error Parsing cluster policy Endpoint resource %s: %v", clusterPolicyEndpoint, err)
-			return err
+			log().Errorf("Error Parsing cluster policy Endpoint resources for podIdentifier %s: %v", podIdentifier, err)
+			return false, err
 		}
 		if err := r.updateClusterPolicyBPFMaps(podIdentifier, ingressRules, egressRules); err != nil {
 			log().Errorf("cluster policy map update(s) failed for podIdentifier %s: %v", podIdentifier, err)
-			return err
+			return false, err
 		}
-		return nil
+		return true, nil
 	}
 
 	// Nothing selects this identifier; clear its eBPF maps.
 	log().Debugf("No cluster policies left for podIdentifier %s, clearing cluster policy maps", podIdentifier)
 	if err := r.updateClusterPolicyBPFMaps(podIdentifier, nil, nil); err != nil {
 		log().Errorf("cluster policy map clear failed for podIdentifier %s: %v", podIdentifier, err)
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 // commitClusterPolicyEndpointState updates the two maps derive left untouched. Runs after
 // cleanup. Callers also pass the pods whose cleanup failed, so the retry derives them as
-// stale again. Keys clusterNetworkPolicyToPodIdentifierMap by
-// GetParentNPNameFromPEName(resourceName) — the same derivation the reader uses, so writes
-// and reads agree when GenerateName truncates the CPE base (CNP names >= 58 chars).
+// stale again. Keys clusterNetworkPolicyToPodIdentifierMap by the exact parent CNP name.
 func (r *ClusterPolicyEndpointsReconciler) commitClusterPolicyEndpointState(
-	resourceName string,
+	parentCNPName string,
 	newTargetPods []npatypes.Pod,
 	clusterWidePodIdentifiers map[string]bool,
 	parentCPEList []string,
 ) {
 	for _, cpeName := range parentCPEList {
+		key := EndpointRequest{Endpoint: types.NamespacedName{Name: cpeName}, Parent: parentCNPName}
 		if len(newTargetPods) > 0 {
-			r.ClusterPolicyEndpointSelectorMap.Store(cpeName, newTargetPods)
+			r.ClusterPolicyEndpointSelectorMap.Store(key, newTargetPods)
 		} else {
-			r.ClusterPolicyEndpointSelectorMap.Delete(cpeName)
+			r.ClusterPolicyEndpointSelectorMap.Delete(key)
 		}
 	}
 
-	parentKey := utils.GetParentNPNameFromPEName(resourceName)
 	if len(clusterWidePodIdentifiers) == 0 {
-		r.clusterNetworkPolicyToPodIdentifierMap.Delete(parentKey)
+		r.clusterNetworkPolicyToPodIdentifierMap.Delete(parentCNPName)
 		return
 	}
 	clusterWidePodIdentifiersList := make([]string, 0, len(clusterWidePodIdentifiers))
 	for pid := range clusterWidePodIdentifiers {
 		clusterWidePodIdentifiersList = append(clusterWidePodIdentifiersList, pid)
 	}
-	r.clusterNetworkPolicyToPodIdentifierMap.Store(parentKey, clusterWidePodIdentifiersList)
+	r.clusterNetworkPolicyToPodIdentifierMap.Store(parentCNPName, clusterWidePodIdentifiersList)
 }
 
 // getClusterPolicyEndpointsOfParentCNP returns the CPEs whose PolicyRef.Name matches
@@ -597,7 +683,7 @@ func (r *ClusterPolicyEndpointsReconciler) commitClusterPolicyEndpointState(
 func (r *ClusterPolicyEndpointsReconciler) getClusterPolicyEndpointsOfParentCNP(ctx context.Context, parentCNP string) ([]policyk8sawsv1.ClusterPolicyEndpoint, error) {
 	ClusterPolicyEndpointList := &policyk8sawsv1.ClusterPolicyEndpointList{}
 	// Cluster-scoped: no namespace filter
-	if err := r.k8sClient.List(ctx, ClusterPolicyEndpointList, &client.ListOptions{}); err != nil {
+	if err := r.k8sClient.List(ctx, ClusterPolicyEndpointList, &client.ListOptions{}, client.UnsafeDisableDeepCopy); err != nil {
 		log().Errorf("Unable to list ClusterPolicyEndpoints err: %v", err)
 		return nil, err
 	}
@@ -625,7 +711,7 @@ func (r *ClusterPolicyEndpointsReconciler) DeriveClusterPolicyFireWallRulesPerPo
 
 func (r *ClusterPolicyEndpointsReconciler) ArePoliciesAvailableInLocalCache(podIdentifier string) bool {
 	if policyEndpointList, ok := r.podIdentifierToClusterPolicyEndpointMap.Load(podIdentifier); ok {
-		if len(policyEndpointList.([]string)) > 0 {
+		if len(policyEndpointList.([]utils.PolicyEndpointRef)) > 0 {
 			log().Infof("Active cluster policies available against podIdentifier %s", podIdentifier)
 			return true
 		}
@@ -639,7 +725,10 @@ func (r *ClusterPolicyEndpointsReconciler) GeteBPFClient() ebpf.BpfClient {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *ClusterPolicyEndpointsReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&policyk8sawsv1.ClusterPolicyEndpoint{}).
-		Complete(r)
+	return setupEndpointController(mgr, "clusterpolicyendpoint", &policyk8sawsv1.ClusterPolicyEndpoint{},
+		clusterPolicyEndpointParent, r, controller.TypedOptions[EndpointRequest]{})
+}
+
+func clusterPolicyEndpointParent(cpe *policyk8sawsv1.ClusterPolicyEndpoint) string {
+	return cpe.Spec.PolicyRef.Name
 }

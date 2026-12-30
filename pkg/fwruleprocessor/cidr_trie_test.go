@@ -166,8 +166,19 @@ func buildTrie(ruleMap map[string]EbpfFirewallRules) *cidrTrie {
 	return trie
 }
 
+// prefixLen returns n's prefix length in its own address family, counting a
+// v4-mapped IPv6 prefix as IPv4.
+func prefixLen(n *net.IPNet) int {
+	ones, bits := n.Mask.Size()
+	if bits == 128 && n.IP.To4() != nil {
+		ones -= 96
+	}
+	return ones
+}
+
 // checkAndDeriveL4InfoFromAnyMatchingCIDRs is the original O(N) linear scan.
-// Retained here as the oracle for TestTrieVsLinear_Randomized.
+// Retained here as the oracle for TestTrieVsLinear_Randomized. An except
+// suppresses a rule's ports only when it covers the whole target.
 func checkAndDeriveL4InfoFromAnyMatchingCIDRs(firewallRule string,
 	cidrsMap map[string]EbpfFirewallRules) []v1alpha1.Port {
 	var matchingCIDRL4Info []v1alpha1.Port
@@ -179,7 +190,7 @@ func checkAndDeriveL4InfoFromAnyMatchingCIDRs(firewallRule string,
 			foundInExcept := false
 			for _, except := range cidrFirewallInfo.Except {
 				_, exceptEntry, _ := net.ParseCIDR(string(except))
-				if exceptEntry.Contains(ipToCheck.IP) {
+				if exceptEntry != nil && exceptEntry.Contains(ipToCheck.IP) && prefixLen(exceptEntry) <= prefixLen(ipToCheck) {
 					foundInExcept = true
 					break
 				}
@@ -195,7 +206,14 @@ func checkAndDeriveL4InfoFromAnyMatchingCIDRs(firewallRule string,
 func assertEquivalent(t *testing.T, ruleMap map[string]EbpfFirewallRules, target string) {
 	t.Helper()
 	linear := checkAndDeriveL4InfoFromAnyMatchingCIDRs(target, ruleMap)
-	trie := checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie(target, buildTrie(ruleMap), ruleMap)
+	// checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie now takes per-CIDR
+	// contribution slices. Each CIDR in this oracle has a single contributing
+	// rule, so wrap each value in a one-element slice.
+	contributions := make(map[string][]cidrContribution, len(ruleMap))
+	for cidr, r := range ruleMap {
+		contributions[cidr] = []cidrContribution{newCIDRContribution(r)}
+	}
+	trie := checkAndDeriveL4InfoFromAnyMatchingCIDRsTrie(target, buildTrie(ruleMap), contributions)
 	assert.Equal(t, portSet(linear), portSet(trie),
 		"trie result must equal linear result for target %s", target)
 }

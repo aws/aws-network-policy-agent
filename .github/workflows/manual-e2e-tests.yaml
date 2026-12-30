@@ -23,7 +23,7 @@ jobs:
         ip-family: [ IPv4, IPv6 ]
         kubernetes-versions: ["1.25", "1.26", "1.27", "1.28"]
     if: github.repository == 'aws/aws-network-policy-agent'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # ubuntu-latest (26.04) ships Helm 4, whose server-side apply conflicts with the vpc-cni addon's fields
     steps:
       - name: Checkout latest commit
         uses: actions/checkout@v3
