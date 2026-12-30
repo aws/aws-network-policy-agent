@@ -1,0 +1,93 @@
+# Scheduled scale test of the default branch: requests an internal scale-test
+# run of the current commit (scale-request.yaml) and waits for its result. A
+# FAIL or ERROR verdict, or no verdict in time, turns this run red; that red
+# run is the team's alarm for a load-dependent regression. A busy harness
+# stays green with a warning, because the commit was not tested at all.
+#
+# Public output is the verdict and the names of violated gates, never
+# thresholds or measured values. The role ARNs, bucket, and registry come from
+# repository secrets, so the account id stays out of the source and the logs.
+name: Scale Tests (default branch)
+
+on:
+  schedule:
+    # Daily during the initial rollout. Relax to weekly ("17 7 * * 1") once
+    # the signal is trusted. Off the top of the hour, when scheduled runs are
+    # most often delayed.
+    - cron: "17 7 * * *"
+  # Manual kicks for validation. Dispatch from the default branch only: the
+  # trigger role's trust policy is scoped to default-branch workflow runs.
+  workflow_dispatch: {}
+
+# All permissions are declared per job.
+permissions: {}
+
+# One run at a time, never cancelled mid-flight (that would orphan the test
+# run it requested). GitHub keeps at most one pending run per group: a newer
+# queued run replaces an older queued one.
+concurrency:
+  group: scale-master
+  cancel-in-progress: false
+
+jobs:
+  request:
+    # Run only from the default branch of this repository; the trigger role's
+    # trust policy is the enforcement, this guard just fails fast.
+    if: github.repository == 'aws/aws-network-policy-agent' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/scale-request.yaml
+    with:
+      sha: ${{ github.sha }}
+    secrets:
+      SCALE_TRIGGER_ROLE_ARN: ${{ secrets.SCALE_TRIGGER_ROLE_ARN }}
+      SCALE_POSTER_ROLE_ARN: ${{ secrets.SCALE_POSTER_ROLE_ARN }}
+      SCALE_BUCKET: ${{ secrets.SCALE_BUCKET }}
+      SCALE_ECR_REGISTRY: ${{ secrets.SCALE_ECR_REGISTRY }}
+
+  verdict:
+    needs: request
+    runs-on: ubuntu-latest
+    # The test run takes several hours; poll well past the longest expected
+    # run before giving up.
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      # The poster role can only read results/. The session must outlast the
+      # polling window (the role's MaxSessionDuration allows 6 h).
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ secrets.SCALE_POSTER_ROLE_ARN }}
+          aws-region: us-west-2
+          role-duration-seconds: 21600
+          mask-aws-account-id: true
+
+      - name: Read the result
+        id: result
+        env:
+          SCALE_BUCKET: ${{ secrets.SCALE_BUCKET }}
+          REQUEST_ID: ${{ needs.request.outputs.request-id }}
+        run: .github/scripts/scale-result.sh "${SCALE_BUCKET}" "${REQUEST_ID}" >> "${GITHUB_OUTPUT}"
+
+      - name: Report the verdict
+        env:
+          VERDICT: ${{ steps.result.outputs.verdict }}
+          GATES: ${{ steps.result.outputs.gates }}
+          CATEGORY: ${{ steps.result.outputs.category }}
+        run: |
+          set -euo pipefail
+          echo "## Scale test verdict: ${VERDICT:-UNKNOWN}${GATES:+ (violated gates: ${GATES})}${CATEGORY:+ (category: ${CATEGORY})}" >> "${GITHUB_STEP_SUMMARY}"
+          case "${VERDICT}:${CATEGORY}" in
+            PASS:) ;;
+            ERROR:busy) echo "::warning::main was not tested: another scale run held the harness. The next scheduled run tries again." ;;
+            TIMEOUT:) echo "::error::no verdict within the polling window; dispatch this workflow again"; exit 1 ;;
+            *) exit 1 ;;
+          esac

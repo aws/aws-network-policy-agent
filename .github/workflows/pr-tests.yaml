@@ -44,6 +44,8 @@ jobs:
         run: make build-linux
       - name: Unit test
         run: make test
+      - name: Scale-test result reader tests
+        run: bash .github/scripts/scale-result-test.sh
       - name: Kernel conntrack tests
         # These tests create a network namespace and conntrack flows, so they
         # need root and skip under make test. Build as the runner user and run

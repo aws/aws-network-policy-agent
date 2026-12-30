@@ -40,6 +40,21 @@ GitHub provides additional document on [forking a repository](https://help.githu
 [creating a pull request](https://help.github.com/articles/creating-a-pull-request/).
 
 
+## Scale tests on pull requests
+Maintainers (write or admin access) can run the project's internal scale test on a pull request's
+current head by commenting:
+
+```
+/scale <full-40-character-head-sha>
+```
+
+A bare `/scale` replies with the exact command to copy. If the test harness is busy, the reply comes
+within about a minute; otherwise an acknowledgment follows once the image is built and pushed. The
+verdict arrives a few hours later: PASS, FAIL with the names of the exceeded scale gates, or ERROR
+with a category. Verdicts carry no measured values and do not gate merging. A pushed commit needs a
+new `/scale` for its current head.
+
+
 ## Finding contributions to work on
 Looking at the existing issues is a great way to find something to contribute on. As our projects, by default, use the default GitHub issue labels (enhancement/bug/duplicate/help wanted/invalid/question/wontfix), looking at any 'help wanted' issues is a great place to start.
 
