@@ -3,6 +3,7 @@ package ebpf
 import (
 	"bytes"
 	"fmt"
+	stdmaps "maps"
 	"runtime"
 	"strings"
 	"sync"
@@ -122,6 +123,13 @@ func (m *InMemoryBpfMap) loadFromKernel() error {
 
 	log().Infof("Loaded %d entries from kernel map", len(m.contents))
 	return nil
+}
+
+// Matches reports whether the map already holds exactly newMapContents.
+func (m *InMemoryBpfMap) Matches(newMapContents map[string][]byte) bool {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	return stdmaps.EqualFunc(m.contents, newMapContents, bytes.Equal)
 }
 
 // BulkRefresh efficiently handles both additions and deletions in a single operation

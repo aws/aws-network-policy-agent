@@ -3,6 +3,7 @@ package fwruleprocessor
 import (
 	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"github.com/aws/aws-network-policy-agent/api/v1alpha1"
 	"github.com/aws/aws-network-policy-agent/pkg/utils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -1617,5 +1619,28 @@ func TestComputeMapEntries_IPv6Slash32IsNotAHost(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Equal(t, tt.want, decodeFirewallMap(t, got))
 		})
+	}
+}
+
+func TestMapEntriesDoNotDependOnPortOrder(t *testing.T) {
+	tcp, udp := corev1.ProtocolTCP, corev1.ProtocolUDP
+	var ports []v1alpha1.Port
+	for port := int32(80); port < 86; port++ {
+		ports = append(ports, v1alpha1.Port{Protocol: &tcp, Port: &port}, v1alpha1.Port{Protocol: &udp, Port: &port})
+	}
+	fwrp := NewFirewallRuleProcessor("10.1.1.1", "/32", false)
+	var policy, clusterPolicy map[string][]byte
+	for i := range 50 {
+		rand.Shuffle(len(ports), func(a, b int) { ports[a], ports[b] = ports[b], ports[a] })
+		rules := []EbpfFirewallRules{{IPCidr: "10.2.0.0/16", L4Info: ports, Action: v1alpha1.ClusterNetworkPolicyRuleActionDeny, Priority: 10}}
+		p, err := fwrp.ComputeMapEntriesFromEndpointRules(rules)
+		require.NoError(t, err)
+		c, err := fwrp.ComputeClusterPolicyMapEntriesFromEndpointRules(rules)
+		require.NoError(t, err)
+		if i == 0 {
+			policy, clusterPolicy = p, c
+		}
+		require.Equal(t, policy, p)
+		require.Equal(t, clusterPolicy, c)
 	}
 }
