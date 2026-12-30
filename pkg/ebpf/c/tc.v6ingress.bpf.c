@@ -93,6 +93,8 @@ struct conntrack_value {
 	__u64 last_seen; // monotonic ns when the datapath last saw this flow
 };
 
+#include "ct_recheck.h"
+
 struct data_t {
 	struct	in6_addr src_ip;	
 	__u32  src_port;
@@ -455,7 +457,7 @@ int handle_ingress(struct __sk_buff *skb)
 			if (flow_val->val != ct_pod_state_val) {
 				int ret = evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state);
 				if (ret == BPF_DROP) {
-					bpf_map_delete_elem(&aws_conntrack_map, &flow_key);
+					ct_mark_denied(flow_val);
 #ifdef NPA_CT_SHORTEN_ON_DENY
 					// A SYN here, such as a retransmit of a flow the previous
 					// policy allowed, leaves the same unanswered entry as a new
@@ -483,14 +485,18 @@ int handle_ingress(struct __sk_buff *skb)
 		reverse_flow_val = (struct conntrack_value *)bpf_map_lookup_elem(&aws_conntrack_map, &reverse_flow_key);
 		// A SYN without ACK opens a connection, so it is evaluated even when its
 		// reversed tuple is an allowed flow: the key has no direction or TCP state.
-		if (reverse_flow_val != NULL && !is_tcp_syn) {
-			// Stored in place through the map value pointer, as above.
-			reverse_flow_val->last_seen = bpf_ktime_get_ns();
+		if (reverse_flow_val != NULL && !is_tcp_syn && ct_accept_reply(reverse_flow_val)) {
 			return BPF_OK;
 		}
 
 		// If we reach here, it means it's a new flow or a non-matching response
 		int verdict = evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state);
+		// A reply the tracked flow no longer lets in can still be allowed by this
+		// direction's rules, but must not stay recorded: a second entry would hide
+		// the tracked flow and could cut it after its rule is restored.
+		if (verdict == BPF_OK && reverse_flow_val != NULL && !is_tcp_syn) {
+			bpf_map_delete_elem(&aws_conntrack_map, &flow_key);
+		}
 #ifdef NPA_CT_SHORTEN_ON_DENY
 		// A denied SYN leaves a kernel conntrack entry that is never answered.
 		// Skipped when the SYN hit a reverse flow: the kernel entry is the live connection's.

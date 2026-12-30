@@ -399,6 +399,7 @@ func NewBpfClient(ctx context.Context, nodeIP string, enablePolicyEventLogs, ena
 
 	ebpfClient.conntrackClient = conntrack.NewConntrackClient(conntrackMap, enableIPv6)
 	log().Info("Initialized Conntrack client")
+	go ebpfClient.rechecker.Run(ctx, conntrackMap, enableIPv6)
 
 	if enablePolicyEventLogs {
 		log().Info(scopeMsg)
@@ -468,6 +469,10 @@ type bpfClient struct {
 	hostMask string
 	// Conntrack client instance
 	conntrackClient conntrack.ConntrackClient
+	// Marks flows for another evaluation after a policy change
+	rechecker conntrack.Rechecker
+	// Host veth names per pod namespaced name, recorded when probes are attached
+	podToHostVeths sync.Map
 	// eBPF SDK Client
 	bpfSDKClient goelf.BpfSDKClient
 	// eBPF TC Client
@@ -1033,6 +1038,12 @@ func (l *bpfClient) AttacheBPFProbes(pod types.NamespacedName, podIdentifier str
 			log().Infof("Successfully attached Egress TC probe for pod: %s in namespace %s at interface %d", pod.Name, pod.Namespace, index)
 		}
 	}
+	l.podToHostVeths.Store(podNamespacedName, hostVethNames)
+	if !podConfirmedLive {
+		// The pod was running before this agent: a policy change may have been
+		// written without its flows being marked.
+		l.rechecker.Request(hostVethNames...)
+	}
 	if !isIngressProbeAttached {
 		l.ingressPodToProgMap.Store(podNamespacedName, ingressProgFD)
 		currentPodSet, _ := l.ingressProgToPodsMap.LoadOrStore(ingressProgFD, make(map[string]struct{}))
@@ -1125,6 +1136,7 @@ func (l *bpfClient) DeleteBPFProbes(pod types.NamespacedName, podIdentifier stri
 	isProgFdShared, err := l.isProgFdShared(pod.Name, pod.Namespace)
 	l.deletePodFromIngressProgPodCaches(pod.Name, pod.Namespace)
 	l.deletePodFromEgressProgPodCaches(pod.Name, pod.Namespace)
+	l.podToHostVeths.Delete(utils.GetPodNamespacedName(pod.Name, pod.Namespace))
 	l.deletedPods.Store(utils.GetPodNamespacedName(pod.Name, pod.Namespace), time.Now())
 
 	if err == nil && !isProgFdShared {
@@ -1533,6 +1545,7 @@ func (l *bpfClient) UpdateEbpfMaps(podIdentifier string, ingressFirewallRules []
 	defer l.podIdentifierLocks.Unlock(podIdentifier)
 
 	var ingressErr, egressErr error
+	rulesChanged := false
 	value, ok := l.policyEndpointeBPFContext.Load(podIdentifier)
 	if !ok {
 		sdkAPIErr.WithLabelValues("updateEbpfMap-no-context").Inc()
@@ -1556,6 +1569,7 @@ func (l *bpfClient) UpdateEbpfMaps(podIdentifier string, ingressFirewallRules []
 			ingressErr = fmt.Errorf("ingress in-mem map: %w", err)
 		} else {
 			start := time.Now()
+			rulesChanged = rulesChanged || !inMemMap.Matches(ingressEntries)
 			writeErr := refreshShadowMap(ingressEntries, ingressComputeErr, inMemMap)
 			duration := msSince(start)
 			sdkAPILatency.WithLabelValues("updateEbpfMap-ingress", fmt.Sprint(writeErr != nil)).Observe(duration)
@@ -1579,6 +1593,7 @@ func (l *bpfClient) UpdateEbpfMaps(podIdentifier string, ingressFirewallRules []
 			egressErr = fmt.Errorf("egress in-mem map: %w", err)
 		} else {
 			start := time.Now()
+			rulesChanged = rulesChanged || !inMemMap.Matches(egressEntries)
 			writeErr := refreshShadowMap(egressEntries, egressComputeErr, inMemMap)
 			duration := msSince(start)
 			sdkAPILatency.WithLabelValues("updateEbpfMap-egress", fmt.Sprint(writeErr != nil)).Observe(duration)
@@ -1590,6 +1605,9 @@ func (l *bpfClient) UpdateEbpfMaps(podIdentifier string, ingressFirewallRules []
 			log().Errorf("Egress Map update failed: %v", egressErr)
 			sdkAPIErr.WithLabelValues("updateEbpfMap-egress").Inc()
 		}
+	}
+	if rulesChanged {
+		l.requestRecheckLocked(peBPFContext)
 	}
 	return errors.Join(ingressErr, egressErr)
 }
@@ -1612,6 +1630,7 @@ func (l *bpfClient) UpdateClusterPolicyEbpfMaps(podIdentifier string, ingressFir
 
 	var ingressProgFD, egressProgFD int
 	var ingressErr, egressErr error
+	rulesChanged := false
 	value, ok := l.policyEndpointeBPFContext.Load(podIdentifier)
 	if !ok {
 		sdkAPIErr.WithLabelValues("updateClusterPolicyEbpfMap-no-context").Inc()
@@ -1635,6 +1654,7 @@ func (l *bpfClient) UpdateClusterPolicyEbpfMaps(podIdentifier string, ingressFir
 			ingressErr = fmt.Errorf("cluster policy ingress in-mem map: %w", err)
 		} else {
 			start := time.Now()
+			rulesChanged = rulesChanged || !inMemMap.Matches(ingressEntries)
 			writeErr := refreshShadowMap(ingressEntries, ingressComputeErr, inMemMap)
 			duration := msSince(start)
 			sdkAPILatency.WithLabelValues("updateClusterPolicyEbpfMap-ingress", fmt.Sprint(writeErr != nil)).Observe(duration)
@@ -1658,6 +1678,7 @@ func (l *bpfClient) UpdateClusterPolicyEbpfMaps(podIdentifier string, ingressFir
 			egressErr = fmt.Errorf("cluster policy egress in-mem map: %w", err)
 		} else {
 			start := time.Now()
+			rulesChanged = rulesChanged || !inMemMap.Matches(egressEntries)
 			writeErr := refreshShadowMap(egressEntries, egressComputeErr, inMemMap)
 			duration := msSince(start)
 			sdkAPILatency.WithLabelValues("updateClusterPolicyEbpfMap-egress", fmt.Sprint(writeErr != nil)).Observe(duration)
@@ -1669,6 +1690,9 @@ func (l *bpfClient) UpdateClusterPolicyEbpfMaps(podIdentifier string, ingressFir
 			log().Errorf("Cluster Policy Egress Map update failed: %v", egressErr)
 			sdkAPIErr.WithLabelValues("updateClusterPolicyEbpfMap-egress").Inc()
 		}
+	}
+	if rulesChanged {
+		l.requestRecheckLocked(peBPFContext)
 	}
 	return errors.Join(ingressErr, egressErr)
 }
@@ -1728,6 +1752,7 @@ func (l *bpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, state 
 	var ingressProgFD, egressProgFD int
 	var mapToUpdate goebpfmaps.BpfMap
 	var ingressErr, egressErr error
+	stateChanged := false
 	keyval := uint32(key)
 	value, ok := l.policyEndpointeBPFContext.Load(podIdentifier)
 	if !ok {
@@ -1747,6 +1772,7 @@ func (l *bpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, state 
 		ingressProgFD = ingressProgInfo.Program.ProgFD
 		mapToUpdate = ingressProgInfo.Maps[utils.TC_INGRESS_POD_STATE_MAP]
 		log().Infof("Pod has an Ingress hook attached. Update the corresponding map progFD: %d, mapName: %s, key: %d, value: %d", ingressProgFD, utils.TC_INGRESS_POD_STATE_MAP, keyval, podStateValue.state)
+		stateChanged = stateChanged || podStateDiffers(mapToUpdate, keyval, podStateValue)
 		start := time.Now()
 		ingressErr = mapToUpdate.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&keyval)), uintptr(unsafe.Pointer(&podStateValue)), 0)
 		sdkAPILatency.WithLabelValues("updateEbpfMap-ingress-podstate", fmt.Sprint(ingressErr != nil)).Observe(msSince(start))
@@ -1761,6 +1787,7 @@ func (l *bpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, state 
 		mapToUpdate = egressProgInfo.Maps[utils.TC_EGRESS_POD_STATE_MAP]
 
 		log().Infof("Pod has an Egress hook attached. Update the corresponding map progFD: %d, mapName: %s, key: %d, value: %d", egressProgFD, utils.TC_EGRESS_POD_STATE_MAP, keyval, podStateValue.state)
+		stateChanged = stateChanged || podStateDiffers(mapToUpdate, keyval, podStateValue)
 		start := time.Now()
 		egressErr = mapToUpdate.CreateUpdateMapEntry(uintptr(unsafe.Pointer(&keyval)), uintptr(unsafe.Pointer(&podStateValue)), 0)
 		sdkAPILatency.WithLabelValues("updateEbpfMap-egress-podstate", fmt.Sprint(egressErr != nil)).Observe(msSince(start))
@@ -1770,7 +1797,36 @@ func (l *bpfClient) UpdatePodStateEbpfMaps(podIdentifier string, key int, state 
 			egressErr = fmt.Errorf("egress pod state map write: %w", egressErr)
 		}
 	}
+	if stateChanged {
+		l.requestRecheckLocked(peBPFContext)
+	}
 	return errors.Join(ingressErr, egressErr)
+}
+
+// podStateDiffers also reports true when the current state cannot be read.
+func podStateDiffers(stateMap goebpfmaps.BpfMap, key uint32, want pod_state) bool {
+	var current pod_state
+	err := stateMap.GetMapEntry(uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&current)))
+	return err != nil || current != want
+}
+
+// requestRecheckLocked asks for the flows of every pod using the programs in
+// peBPFContext to be evaluated again. Callers must hold the podIdentifier lock.
+func (l *bpfClient) requestRecheckLocked(peBPFContext BPFContext) {
+	l.requestRecheckForPods(l.ingressProgToPodsMap, peBPFContext.ingressPgmInfo.Program.ProgFD)
+	l.requestRecheckForPods(l.egressProgToPodsMap, peBPFContext.egressPgmInfo.Program.ProgFD)
+}
+
+func (l *bpfClient) requestRecheckForPods(progToPods *sync.Map, progFD int) {
+	pods, ok := progToPods.Load(progFD)
+	if !ok {
+		return
+	}
+	for pod := range pods.(map[string]struct{}) {
+		if hostVeths, ok := l.podToHostVeths.Load(pod); ok {
+			l.rechecker.Request(hostVeths.([]string)...)
+		}
+	}
 }
 
 func (l *bpfClient) isEBPFProbeAttached(podName string, podNamespace string) (bool, bool) {

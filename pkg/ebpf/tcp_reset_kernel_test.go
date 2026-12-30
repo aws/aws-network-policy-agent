@@ -133,6 +133,7 @@ type family struct {
 type loadedFamily struct {
 	ingressFD, egressFD                                                                  int
 	config, pending, conntrack, events, ingress, egress, ingressPodState, egressPodState goebpfmaps.BpfMap
+	ingressMaps, egressMaps                                                              map[string]goebpfmaps.BpfMap
 }
 
 // loadFamily loads the events and shared binaries, then ingressBinary and the
@@ -173,6 +174,7 @@ func loadFamily(t *testing.T, dir string, fam family, ingressBinary string) load
 		writePodState(t, stateMap, CLUSTER_POLICY_POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 	}
 	return loadedFamily{ingressFD: ingressFD, egressFD: egressFD,
+		ingressMaps: ingressMaps, egressMaps: egressMaps,
 		config: sharedMaps[TC_CONFIG_MAP], pending: sharedMaps[TCP_RESET_PENDING_MAP],
 		conntrack: globalMaps[AWS_CONNTRACK_MAP], events: globalMaps[AWS_EVENTS_MAP], ingress: ingressMaps[utils.TC_INGRESS_MAP], egress: egressMaps[utils.TC_EGRESS_MAP], ingressPodState: ingressMaps[utils.TC_INGRESS_POD_STATE_MAP],
 		egressPodState: egressMaps[utils.TC_EGRESS_POD_STATE_MAP]}
@@ -282,6 +284,10 @@ func tcpChecksum(src, dst netip.Addr, segment []byte) uint16 {
 // It returns the ifindex BPF_PROG_TEST_RUN gave the packet, which the programs
 // put in their flow and pending keys, read from the pending entry.
 func assertAnsweredWithReset(t *testing.T, progs loadedFamily, syn tcpSegment) (ifindex uint32) {
+	return assertReset(t, progs, syn, 0)
+}
+
+func assertReset(t *testing.T, progs loadedFamily, syn tcpSegment, markers int) (ifindex uint32) {
 	t.Helper()
 	verdict, frame := testRun(t, progs.ingressFD, syn.packet())
 	require.Equal(t, uint32(tcActRedirect), verdict)
@@ -318,7 +324,7 @@ func assertAnsweredWithReset(t *testing.T, progs loadedFamily, syn tcpSegment) (
 	assert.Equal(t, byte(tcpFlagRst|tcpFlagAck), tcp[13], "flags")
 	assert.Zero(t, tcpChecksum(src, dst, tcp), "TCP checksum")
 
-	assert.Zero(t, countEntries(t, progs.conntrack), "no flow for the denied SYN: a stale one is removed")
+	assert.Equal(t, markers, countEntries(t, progs.conntrack), "no flow for the denied SYN")
 	pending, err := progs.pending.GetAllMapKeys()
 	require.NoError(t, err)
 	if assert.Len(t, pending, 1, "RST recorded for the egress program") {
@@ -332,7 +338,7 @@ func assertAnsweredWithReset(t *testing.T, progs loadedFamily, syn tcpSegment) (
 	verdict, _ = testRun(t, progs.egressFD, frame)
 	assert.Equal(t, uint32(tcActOK), verdict, "egress passes the RST")
 	assert.Zero(t, countEntries(t, progs.pending), "egress consumed the entry")
-	assert.Zero(t, countEntries(t, progs.conntrack), "no flow recorded")
+	assert.Equal(t, markers, countEntries(t, progs.conntrack), "no flow recorded")
 
 	verdict, _ = testRun(t, progs.egressFD, frame)
 	assert.Equal(t, uint32(tcActShot), verdict, "a second identical RST is the pod's own and is denied")
@@ -398,7 +404,8 @@ func TestTCPResetOnDenyKernel(t *testing.T) {
 					// recorded flow whose state differs from the pod's current
 					// one takes that path.
 					recordStaleFlow(t, progs.conntrack, syn, ifindex)
-					assertAnsweredWithReset(t, progs, syn)
+					assertReset(t, progs, syn, 1)
+					clearMap(t, progs.conntrack)
 				})
 				t.Run("a RST that misses its pending entry records no flow with the flag on, as before with it off", func(t *testing.T) {
 					// Two SYNs on one tuple, denied before the first RST reaches

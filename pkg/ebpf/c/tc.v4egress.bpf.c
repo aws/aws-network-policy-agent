@@ -93,6 +93,8 @@ struct conntrack_value {
    __u64 last_seen; // monotonic ns when the datapath last saw this flow
 };
 
+#include "ct_recheck.h"
+
 struct data_t {
 	__u32  src_ip;
 	__u32  src_port;
@@ -554,7 +556,7 @@ int handle_egress(struct __sk_buff *skb)
 			if (flow_val->val != ct_pod_state_val) {
 				int ret = evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state, true);
 				if (ret == BPF_DROP) {
-					bpf_map_delete_elem(&aws_conntrack_map, &flow_key);
+					ct_mark_denied(flow_val);
 					return BPF_DROP;
 				}
 				return BPF_OK;
@@ -575,16 +577,21 @@ int handle_egress(struct __sk_buff *skb)
 
 		// A SYN without ACK opens a connection, so it is evaluated even when its
 		// reversed tuple is an allowed flow: the key has no direction or TCP state.
-		if (reverse_flow_val != NULL && !is_tcp_syn) {
-			// Stored in place through the map value pointer, as above.
-			reverse_flow_val->last_seen = bpf_ktime_get_ns();
+		if (reverse_flow_val != NULL && !is_tcp_syn && ct_accept_reply(reverse_flow_val)) {
 			return BPF_OK;
 		}
 
 		// If we reach here, it means it's a new flow or a non-matching response.
 		// With TCP reset on deny on, a RST is evaluated but starts no flow; see
 		// evaluateFlow. The flag is read only for RSTs.
-		return evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state, !(is_tcp_rst && tcp_reset_on_deny_enabled()));
+		int verdict = evaluateFlow(trie_key, flow_key, ct_pod_state_val, &evt, pst->state, !(is_tcp_rst && tcp_reset_on_deny_enabled()));
+		// A reply the tracked flow no longer lets in can still be allowed by this
+		// direction's rules, but must not stay recorded: a second entry would hide
+		// the tracked flow and could cut it after its rule is restored.
+		if (verdict == BPF_OK && reverse_flow_val != NULL && !is_tcp_syn) {
+			bpf_map_delete_elem(&aws_conntrack_map, &flow_key);
+		}
+		return verdict;
 	}
 	if (ether->h_proto == NPA_ETH_P_ARP) {
 		return BPF_OK;

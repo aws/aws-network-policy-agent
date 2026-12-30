@@ -1,9 +1,12 @@
 package fwruleprocessor
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -425,8 +428,11 @@ func mergeDuplicateL4Info(ports []v1alpha1.Port) []v1alpha1.Port {
 		}
 	}
 
-	for _, port := range uniquePorts {
-		result = append(result, port)
+	// Sorted, so unchanged rules always encode to the same map value.
+	for _, key := range slices.SortedFunc(maps.Keys(uniquePorts), func(a, b portKey) int {
+		return cmp.Or(cmp.Compare(a.port, b.port), cmp.Compare(a.endPort, b.endPort), cmp.Compare(a.protocol, b.protocol))
+	}) {
+		result = append(result, uniquePorts[key])
 	}
 
 	return result
@@ -605,8 +611,9 @@ func (f *FirewallRuleProcessor) removeDuplicateL4Rules(l4Rules []utils.L4Rule) [
 		}
 	}
 
-	for _, rule := range uniquePorts {
-		result = append(result, rule)
+	// Sorted, so unchanged rules always encode to the same map value.
+	for _, key := range slices.Sorted(maps.Keys(uniquePorts)) {
+		result = append(result, uniquePorts[key])
 	}
 
 	return result
