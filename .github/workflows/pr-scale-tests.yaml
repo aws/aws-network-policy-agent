@@ -1,0 +1,361 @@
+# On-demand scale test for a pull request.
+#
+# A maintainer (write or admin access) comments `/scale <full-40-char-sha>` on
+# an open PR, where the sha is the current PR head. A bare `/scale` gets a
+# reply with the exact command to copy. The workflow requests an internal
+# scale-test run of that exact commit (scale-request.yaml) and posts the
+# verdict as a PR comment: PASS, FAIL with the names of the violated gates, or
+# ERROR with a category. The comment is informational and does not gate
+# merging. Thresholds and measured values never appear in public output.
+#
+# Security model: this workflow and scale-request.yaml always run from the
+# default branch, so PR code cannot alter the gating. PR code runs only in the
+# reusable workflow's `build` job (see its header). The role ARNs, bucket, and
+# registry come from repository secrets.
+#
+# Concurrency: none. A concurrency group keeps one pending run and cancels
+# the older one, which would silently drop a queued `/scale`. Every comment
+# gets its own run and answer; the backend runs one test at a time and
+# answers a request that arrives during another run as ERROR(busy).
+name: PR Scale Tests
+
+on:
+  issue_comment:
+    types: [created]
+
+# All permissions are declared per job.
+permissions: {}
+
+env:
+  AWS_REGION: us-west-2
+
+jobs:
+  # Validates the trigger: open PR, commenter with write or admin access, and
+  # a full 40-hex sha equal to the current PR head, so reviewed code is tested
+  # code. Every outcome gets a reply within about a minute; a failed GitHub
+  # lookup says to try again instead of looking like a rejection. No cloud
+  # credentials and no secrets.
+  gate:
+    # A cheap prefilter; the script below ignores comments that only start
+    # with the word (for example `/scaled`).
+    if: |
+      github.repository == 'aws/aws-network-policy-agent' &&
+      github.event.issue.pull_request != null &&
+      startsWith(github.event.comment.body, '/scale')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.validate.outputs.sha }}
+      answered: ${{ steps.validate.outputs.answered }}
+    steps:
+      - name: Validate the trigger comment
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Comment text and author are untrusted input: passed only through
+          # environment variables, never interpolated into the script.
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          AUTHOR: ${{ github.event.comment.user.login }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+
+          # Posts a reply and records that the requester got an answer; if
+          # posting fails too, the run keeps a diagnostic and the
+          # report-failure job tries again.
+          reply() {
+            if gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="$1" >/dev/null; then
+              echo "answered=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "::error::could not post the reply to the /scale comment"
+            fi
+          }
+          reject() {
+            reply "$1"
+            echo "::error::scale trigger rejected"
+            exit 1
+          }
+          # Fails closed: a lookup error is never read as a rejection.
+          lookup_failed() {
+            reply ":warning: Could not check $1 just now, so \`/scale\` did not start. Try again in a few minutes."
+            echo "::error::GitHub lookup failed: $1"
+            exit 1
+          }
+
+          # Only the command itself: `/scale`, alone or followed by arguments.
+          if [[ ! "${COMMENT_BODY}" =~ ^/scale([[:space:]]|$) ]]; then
+            echo "Not a /scale command."
+            exit 0
+          fi
+
+          # The commenter must have write or admin access to this repository.
+          if ! PERMISSION=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${AUTHOR}/permission" --jq '.permission'); then
+            lookup_failed "your permission on this repository"
+          fi
+          if [[ "${PERMISSION}" != "admin" && "${PERMISSION}" != "write" ]]; then
+            reject ":no_entry: @${AUTHOR} does not have write access to this repository, so \`/scale\` is not available."
+          fi
+
+          if ! PR_STATE=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '[.state, .head.sha] | @tsv'); then
+            lookup_failed "this pull request's state"
+          fi
+          IFS=$'\t' read -r STATE HEAD_SHA <<< "${PR_STATE}"
+          if [[ ! "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            lookup_failed "this pull request's head commit"
+          fi
+          if [[ "${STATE}" != "open" ]]; then
+            reject ":no_entry: This pull request is not open."
+          fi
+
+          COPY=$(printf '\n\n```\n/scale %s\n```' "${HEAD_SHA}")
+          # /scale must name the full 40-hex commit to test.
+          pattern='^/scale[[:space:]]+([0-9a-f]{40})([[:space:]]|$)'
+          if [[ ! "${COMMENT_BODY}" =~ ${pattern} ]]; then
+            reject ":information_source: \`/scale\` needs the full 40-character head commit. To test this pull request's current head, comment:${COPY}"
+          fi
+          SHA="${BASH_REMATCH[1]}"
+          if [[ "${HEAD_SHA}" != "${SHA}" ]]; then
+            reject ":no_entry: \`${SHA}\` is not the current head of this pull request. To test the current head, comment:${COPY}"
+          fi
+
+          echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
+
+  # Fast busy answer: the backend publishes a requests/_busy marker while a
+  # run is in flight. Probing it here answers "busy, try later" in about a
+  # minute instead of after the image build. The probe is advisory: any read
+  # failure (including "marker absent", which this role cannot distinguish
+  # from "not found" because it holds GetObject on this one key and no
+  # ListBucket) counts as not busy, and the backend's own lock stays
+  # authoritative — a race simply ends as an ERROR(busy) result. A marker
+  # older than 8 hours also counts as not busy: no run lasts that long, and the
+  # backend takes over a lock that old, so a leaked marker cannot block
+  # `/scale` until it expires.
+  busy-check:
+    needs: gate
+    if: needs.gate.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      issues: write
+    env:
+      SCALE_BUCKET: ${{ secrets.SCALE_BUCKET }}
+    outputs:
+      busy: ${{ steps.probe.outputs.busy }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ secrets.SCALE_TRIGGER_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Probe the busy marker
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          FRESH=false
+          if LAST_MODIFIED=$(aws s3api head-object --bucket "${SCALE_BUCKET}" --key requests/_busy \
+                --query LastModified --output text 2>/dev/null) &&
+             MODIFIED_AT=$(date -d "${LAST_MODIFIED}" +%s 2>/dev/null) &&
+             (( $(date +%s) - MODIFIED_AT < 8 * 3600 )); then
+            FRESH=true
+          fi
+          if [[ "${FRESH}" == "true" ]]; then
+            # The marker's contents stay private; the reply only says busy.
+            BODY=$(printf ':hourglass: The scale-test harness is busy with another run. Try again later with:\n\n```\n/scale %s\n```\n\n(Use the current head if it has moved.)' "${SHA}")
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="${BODY}" >/dev/null
+            echo "busy=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "busy=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+  request:
+    needs: [gate, busy-check]
+    if: needs.busy-check.outputs.busy == 'false'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/scale-request.yaml
+    with:
+      sha: ${{ needs.gate.outputs.sha }}
+    secrets:
+      SCALE_TRIGGER_ROLE_ARN: ${{ secrets.SCALE_TRIGGER_ROLE_ARN }}
+      SCALE_POSTER_ROLE_ARN: ${{ secrets.SCALE_POSTER_ROLE_ARN }}
+      SCALE_BUCKET: ${{ secrets.SCALE_BUCKET }}
+      SCALE_ECR_REGISTRY: ${{ secrets.SCALE_ECR_REGISTRY }}
+
+  # The request exists, so an ack always means a run was requested. The
+  # verdict waits for the ack, so a fast ERROR never lands before it; a
+  # failed post does not fail the job, and a re-run does not post twice.
+  ack:
+    needs: [gate, request]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Post the ack comment
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          DIGEST: ${{ needs.request.outputs.digest }}
+          REQUEST_ID: ${{ needs.request.outputs.request-id }}
+        run: |
+          set -euo pipefail
+          MARKER="<!-- scale-ack:${REQUEST_ID} -->"
+          # Capture first: under pipefail an early-exiting grep -q can SIGPIPE gh and flip the test.
+          bodies=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+          if grep -qF -- "${MARKER}" <<< "${bodies}"; then
+            exit 0
+          fi
+          BODY=$(printf 'Scale run accepted: request `%s`\n- Commit: `%s`\n- Image digest: `%s`\n- Run: %s\n\nThe verdict will be posted here when the run completes (typically a few hours).' \
+            "${REQUEST_ID}" "${SHA}" "${DIGEST}" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="${BODY}"$'\n\n'"${MARKER}" >/dev/null
+
+  # Waits for the result and posts the verdict once. The comment is the
+  # signal, so this job succeeds after a verdict or a timeout note. Every
+  # comment carries a request-scoped marker, and only this workflow's own
+  # comments count. A final verdict ends the job's work for that request; a
+  # timeout note still lets a re-run post the verdict once it exists.
+  verdict:
+    needs: [gate, request, ack]
+    runs-on: ubuntu-latest
+    # The test run takes several hours; poll well past the longest expected
+    # run before giving up.
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    outputs:
+      answered: ${{ steps.posted.outputs.final || steps.post.outputs.answered }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.issue.number }}
+      REQUEST_ID: ${{ needs.request.outputs.request-id }}
+    steps:
+      - name: Check for a posted verdict
+        id: posted
+        run: |
+          set -euo pipefail
+          # A failed lookup only costs the poll: the post step checks again.
+          if ! bodies=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              --jq '.[] | select(.user.login == "github-actions[bot]") | .body'); then
+            echo "::warning::could not read the PR comments; polling for the result anyway"
+            exit 0
+          fi
+          if grep -qF -- "<!-- scale-verdict:${REQUEST_ID} -->" <<< "${bodies}"; then
+            echo "The verdict for request ${REQUEST_ID} is already posted."
+            echo "final=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      # The default branch's copy of the script: issue_comment runs check out
+      # the default branch, never the PR.
+      - if: steps.posted.outputs.final != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      # The poster role can only read results/. The session must outlast the
+      # polling window (the role's MaxSessionDuration allows 6 h).
+      - if: steps.posted.outputs.final != 'true'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ secrets.SCALE_POSTER_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 21600
+          mask-aws-account-id: true
+
+      - name: Read the result
+        if: steps.posted.outputs.final != 'true'
+        id: result
+        env:
+          SCALE_BUCKET: ${{ secrets.SCALE_BUCKET }}
+        run: .github/scripts/scale-result.sh "${SCALE_BUCKET}" "${REQUEST_ID}" >> "${GITHUB_OUTPUT}"
+
+      - name: Post the verdict
+        if: steps.posted.outputs.final != 'true'
+        id: post
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+          VERDICT: ${{ steps.result.outputs.verdict }}
+          GATES: ${{ steps.result.outputs.gates }}
+          CATEGORY: ${{ steps.result.outputs.category }}
+        run: |
+          set -euo pipefail
+          MARKER="<!-- scale-verdict:${REQUEST_ID} -->"
+          # comment <marker> <text>: posts unless this marker or the final verdict is already posted.
+          comment() {
+            local bodies
+            # Capture first: under pipefail an early-exiting grep -q can SIGPIPE gh and flip the test.
+            bodies=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+            if ! grep -qF -e "$1" -e "${MARKER}" <<< "${bodies}"; then
+              gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="$2"$'\n\n'"$1" >/dev/null
+            fi
+            echo "answered=true" >> "${GITHUB_OUTPUT}"
+          }
+          RUN="\`${SHA}\` (request \`${REQUEST_ID}\`)"
+          RECOVERY=$(printf '\n\n```\n/scale %s\n```\n\n(Use the current head if it has moved.)' "${SHA}")
+          case "${VERDICT}:${CATEGORY}" in
+            PASS:) comment "${MARKER}" ":white_check_mark: Scale test PASSED for ${RUN}." ;;
+            FAIL:) comment "${MARKER}" ":x: Scale test FAILED for ${RUN}. Violated gates: ${GATES}." ;;
+            ERROR:busy) comment "${MARKER}" ":hourglass: Scale test did not run for ${RUN}: the harness was busy. Try again later with:${RECOVERY}" ;;
+            ERROR:*) comment "${MARKER}" ":warning: Scale test ERROR for ${RUN}, category: ${CATEGORY}. A maintainer will investigate." ;;
+            # Losing the in-run verdict (lost runner, run longer than the window) is by design: re-trigger.
+            TIMEOUT:) comment "<!-- scale-timeout:${REQUEST_ID} -->" ":warning: No verdict for ${RUN} within the polling window. To try again, comment:${RECOVERY}" ;;
+            *) comment "${MARKER}" ":warning: Scale test produced an unrecognized verdict for ${RUN}. A maintainer will investigate." ;;
+          esac
+
+  # Any failure that left the requester without an answer still gets one:
+  # configuration, credentials, build, push, request write, the verdict job
+  # (rejected credentials included), or a gate reply that could not be posted.
+  # Failures that already answered (rejections, lookup-failure replies, a
+  # posted verdict) are skipped, so the PR gets one reply.
+  report-failure:
+    needs: [gate, busy-check, request, verdict]
+    if: |
+      failure() &&
+      needs.gate.outputs.answered != 'true' &&
+      needs.verdict.outputs.answered != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Post the failure comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          REQUEST_ID: ${{ needs.request.outputs.request-id }}
+        run: |
+          set -euo pipefail
+          # Per attempt: a re-run that fails again still gets a reply, unless a verdict exists.
+          MARKER="<!-- scale-failure:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} -->"
+          # Capture first: under pipefail an early-exiting grep -q can SIGPIPE gh and flip the test.
+          POSTED=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+          if grep -qF -e "${MARKER}" -e "<!-- scale-verdict:${REQUEST_ID} -->" <<< "${POSTED}"; then
+            exit 0
+          fi
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [[ "${SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            BODY=$(printf ':warning: The scale test for `%s` could not complete because this workflow run failed: %s\n\nTo try again, comment:\n\n```\n/scale %s\n```\n\n(Use the current head if it has moved.) A maintainer will investigate if it keeps failing.' "${SHA}" "${RUN_URL}" "${SHA}")
+          else
+            BODY=$(printf ':warning: `/scale` could not be processed because this workflow run failed: %s\n\nTry again with `/scale <current-head-sha>`. A maintainer will investigate if it keeps failing.' "${RUN_URL}")
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            -f body="${BODY}"$'\n\n'"${MARKER}" >/dev/null
