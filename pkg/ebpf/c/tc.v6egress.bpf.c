@@ -410,6 +410,14 @@ int handle_egress(struct __sk_buff *skb)
 
 		struct ipv6_l4_info l4 = {};
 		parse_ipv6_l4(skb, ip, &l4);
+		// No transport header to judge: drop a truncated packet, and fail
+		// closed on a chain past the walk limit once any policy applies.
+		if (l4.status == IPV6_L4_SHORT) {
+			return BPF_DROP;
+		}
+		if (l4.status == IPV6_L4_UNRESOLVED) {
+			return unparsed_l2_verdict(egress_pod_state_map);
+		}
 		if (l4.protocol == NPA_IPPROTO_ICMPV6) {
 			return BPF_OK;
 		}
