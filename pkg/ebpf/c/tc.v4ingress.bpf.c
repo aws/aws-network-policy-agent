@@ -390,24 +390,30 @@ int handle_ingress(struct __sk_buff *skb)
 		}
 
 		// IP options move the transport header, so it is read from where ihl puts it.
-		// An ihl below 5 is malformed and leaves the ports at 0.
+		// A packet that cannot hold that header gets the short-L4 verdict.
 		if (ip->ihl != 5) {
-			if (ip->ihl > 5) {
-				__u32 l4_off = ETH_HLEN + ip->ihl * 4;
-				if (ip->protocol == IPPROTO_TCP) {
-					struct tcphdr th;
-					if (bpf_skb_load_bytes(skb, l4_off, &th, sizeof(th)) == 0) {
-						l4_src_port = bpf_ntohs(th.source);
-						l4_dst_port = bpf_ntohs(th.dest);
-						is_tcp_syn = th.syn && !th.ack;
-					}
-				} else if (ip->protocol == IPPROTO_UDP || ip->protocol == IPPROTO_SCTP) {
-					__be16 ports[2];
-					if (bpf_skb_load_bytes(skb, l4_off, ports, sizeof(ports)) == 0) {
-						l4_src_port = bpf_ntohs(ports[0]);
-						l4_dst_port = bpf_ntohs(ports[1]);
-					}
+			if (ip->ihl < 5) {
+				return BPF_DROP;
+			}
+			__u32 l4_off = ETH_HLEN + ip->ihl * 4;
+			if (ip->protocol == IPPROTO_TCP) {
+				struct tcphdr th;
+				if (l4_off + sizeof(th) > skb->len ||
+				    bpf_skb_load_bytes(skb, l4_off, &th, sizeof(th)) != 0) {
+					return ipv4_short_l4_verdict(ip);
 				}
+				l4_src_port = bpf_ntohs(th.source);
+				l4_dst_port = bpf_ntohs(th.dest);
+				is_tcp_syn = th.syn && !th.ack;
+			} else if (ip->protocol == IPPROTO_UDP || ip->protocol == IPPROTO_SCTP) {
+				__u32 l4_len = ip->protocol == IPPROTO_UDP ? sizeof(struct udphdr) : sizeof(struct sctphdr);
+				__be16 ports[2];
+				if (l4_off + l4_len > skb->len ||
+				    bpf_skb_load_bytes(skb, l4_off, ports, sizeof(ports)) != 0) {
+					return ipv4_short_l4_verdict(ip);
+				}
+				l4_src_port = bpf_ntohs(ports[0]);
+				l4_dst_port = bpf_ntohs(ports[1]);
 			}
 		} else {
 			switch (ip->protocol) {

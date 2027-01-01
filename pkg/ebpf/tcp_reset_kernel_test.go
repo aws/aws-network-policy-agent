@@ -133,6 +133,7 @@ type family struct {
 type loadedFamily struct {
 	ingressFD, egressFD                                                                  int
 	config, pending, conntrack, events, ingress, egress, ingressPodState, egressPodState goebpfmaps.BpfMap
+	cpIngress, cpEgress                                                                  goebpfmaps.BpfMap
 }
 
 // loadFamily loads the events and shared binaries, then ingressBinary and the
@@ -175,7 +176,8 @@ func loadFamily(t *testing.T, dir string, fam family, ingressBinary string) load
 	return loadedFamily{ingressFD: ingressFD, egressFD: egressFD,
 		config: sharedMaps[TC_CONFIG_MAP], pending: sharedMaps[TCP_RESET_PENDING_MAP],
 		conntrack: globalMaps[AWS_CONNTRACK_MAP], events: globalMaps[AWS_EVENTS_MAP], ingress: ingressMaps[utils.TC_INGRESS_MAP], egress: egressMaps[utils.TC_EGRESS_MAP], ingressPodState: ingressMaps[utils.TC_INGRESS_POD_STATE_MAP],
-		egressPodState: egressMaps[utils.TC_EGRESS_POD_STATE_MAP]}
+		egressPodState: egressMaps[utils.TC_EGRESS_POD_STATE_MAP],
+		cpIngress:      ingressMaps[utils.TC_CLUSTER_POLICY_INGRESS_MAP], cpEgress: egressMaps[utils.TC_CLUSTER_POLICY_EGRESS_MAP]}
 }
 
 func writePodState(t *testing.T, stateMap goebpfmaps.BpfMap, key, state int) {

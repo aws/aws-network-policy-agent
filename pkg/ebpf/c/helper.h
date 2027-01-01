@@ -26,7 +26,7 @@ enum {
 #define NPA_IPPROTO_DSTOPTS 60
 
 #define NPA_ETH_HLEN 14
-#define IPV6_EXT_WALK_LIMIT 6
+#define IPV6_EXT_WALK_LIMIT 8
 #define IPV6_FRAGMENT_HDR_LEN 8
 #define TCP_FLAGS_OFFSET 13
 #define TCP_FLAG_SYN 0x02
@@ -36,8 +36,16 @@ enum {
 #define UDP_HDR_LEN 8
 #define SCTP_MIN_HDR_LEN 12
 
+// How far parse_ipv6_l4 got. SHORT: a header runs past the packet.
+// UNRESOLVED: still on an extension header after IPV6_EXT_WALK_LIMIT.
+#define IPV6_L4_OK 0
+#define IPV6_L4_LATER_FRAGMENT 1
+#define IPV6_L4_SHORT 2
+#define IPV6_L4_UNRESOLVED 3
+
 struct ipv6_l4_info {
 	__u8 protocol;
+	__u8 status;
 	__u16 offset;
 	__u16 src_port;
 	__u16 dst_port;
@@ -72,6 +80,7 @@ static __always_inline void parse_ipv6_l4(struct __sk_buff *skb, struct ipv6hdr 
 	__u16 offset = sizeof(*ip);
 
 	info->protocol = protocol;
+	info->status = IPV6_L4_OK;
 	info->offset = offset;
 	info->src_port = 0;
 	info->dst_port = 0;
@@ -89,6 +98,7 @@ static __always_inline void parse_ipv6_l4(struct __sk_buff *skb, struct ipv6hdr 
 			__u8 frag[4];
 			if (bpf_skb_load_bytes(skb, NPA_ETH_HLEN + offset, frag, sizeof(frag)) != 0 ||
 			    NPA_ETH_HLEN + offset + IPV6_FRAGMENT_HDR_LEN > skb->len) {
+				info->status = IPV6_L4_SHORT;
 				return;
 			}
 
@@ -100,6 +110,7 @@ static __always_inline void parse_ipv6_l4(struct __sk_buff *skb, struct ipv6hdr 
 			if ((frag_off & 0xfff8) != 0) {
 				info->protocol = protocol;
 				info->offset = offset;
+				info->status = IPV6_L4_LATER_FRAGMENT;
 				return;
 			}
 			continue;
@@ -107,11 +118,13 @@ static __always_inline void parse_ipv6_l4(struct __sk_buff *skb, struct ipv6hdr 
 
 		__u8 ext[2];
 		if (bpf_skb_load_bytes(skb, NPA_ETH_HLEN + offset, ext, sizeof(ext)) != 0) {
+			info->status = IPV6_L4_SHORT;
 			return;
 		}
 
 		__u32 ext_len = ((__u32)ext[1] + 1) * 8;
 		if (NPA_ETH_HLEN + offset + ext_len > skb->len) {
+			info->status = IPV6_L4_SHORT;
 			return;
 		}
 
@@ -122,16 +135,27 @@ static __always_inline void parse_ipv6_l4(struct __sk_buff *skb, struct ipv6hdr 
 	info->protocol = protocol;
 	info->offset = offset;
 
+	if (ipv6_is_ext_header(protocol)) {
+		info->status = IPV6_L4_UNRESOLVED;
+		return;
+	}
+
 	__u16 l4_len = ipv6_l4_min_len(protocol);
-	if (l4_len == 0 || NPA_ETH_HLEN + offset + l4_len > skb->len) {
+	if (l4_len == 0) {
+		return;
+	}
+	if (NPA_ETH_HLEN + offset + l4_len > skb->len) {
+		info->status = IPV6_L4_SHORT;
 		return;
 	}
 
 	__be16 ports[2];
-	if (bpf_skb_load_bytes(skb, NPA_ETH_HLEN + offset, ports, sizeof(ports)) == 0) {
-		info->src_port = bpf_ntohs(ports[0]);
-		info->dst_port = bpf_ntohs(ports[1]);
+	if (bpf_skb_load_bytes(skb, NPA_ETH_HLEN + offset, ports, sizeof(ports)) != 0) {
+		info->status = IPV6_L4_SHORT;
+		return;
 	}
+	info->src_port = bpf_ntohs(ports[0]);
+	info->dst_port = bpf_ntohs(ports[1]);
 
 	if (protocol == IPPROTO_TCP) {
 		(void)bpf_skb_load_bytes(skb, NPA_ETH_HLEN + offset + TCP_FLAGS_OFFSET, &info->tcp_flags,
